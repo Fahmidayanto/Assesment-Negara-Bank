@@ -9,7 +9,7 @@ Mirrors production `SparkKubernetesOperator` / `DatabricksRunNowOperator`:
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -27,8 +27,39 @@ BRONZE_READY_ASSET = Asset("s3://negarabank-bronze/ready")
 SILVER_READY_ASSET = Asset("s3://negarabank-silver/ready")
 
 
+def resolve_business_date(**context: Any) -> str:
+    """
+    Resolve YYYY-MM-DD business date safely across Airflow 3 Asset runs,
+    manual `dag_run.conf`, and cron-scheduled runs (Asset runs omit `ds`).
+    """
+    triggering_events = context.get("triggering_asset_events") or {}
+    for events in triggering_events.values():
+        if events:
+            latest_extra = getattr(events[-1], "extra", None) or {}
+            if latest_extra.get("snapshot_date"):
+                snap = str(latest_extra["snapshot_date"])
+                logger.info("Resolved snapshot_date=%s from triggering Asset metadata.", snap)
+                return snap
+
+    dag_run = context.get("dag_run")
+    conf = (getattr(dag_run, "conf", None) or {}) if dag_run else {}
+    if conf.get("snapshot_date"):
+        snap = str(conf["snapshot_date"])
+        logger.info("Resolved snapshot_date=%s from dag_run.conf.", snap)
+        return snap
+
+    if context.get("ds"):
+        snap = str(context["ds"])
+        logger.info("Resolved snapshot_date=%s from Airflow ds.", snap)
+        return snap
+
+    snap = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    logger.info("Resolved snapshot_date=%s from UTC fallback.", snap)
+    return snap
+
+
 def alert_engineer_after_max_retries(context: Dict[str, Any]) -> None:
-    """Alert on-call Data Engineer ONLY when all 3 retries are exhausted."""
+    """Alert on-call Data Engineer ONLY on the 3rd failure (1 initial try + 2 retries)."""
     ti = context["task_instance"]
     if ti.try_number <= ti.max_tries:
         logger.warning(
@@ -45,7 +76,7 @@ def alert_engineer_after_max_retries(context: Dict[str, Any]) -> None:
         "team": "data-engineering-oncall",
         "dag_id": context["dag"].dag_id,
         "task_id": ti.task_id,
-        "logical_date": context["ds"],
+        "logical_date": context.get("ds") or resolve_business_date(**context),
         "attempts": ti.try_number,
         "error": str(context.get("exception", "Unknown error"))[:500],
     }
@@ -56,7 +87,7 @@ def alert_engineer_after_max_retries(context: Dict[str, Any]) -> None:
         req = urllib.request.Request(
             webhook_url,
             data=json.dumps(
-                {"text": f"[CRITICAL] {payload['dag_id']}.{payload['task_id']} failed 3x: {payload}"}
+                {"text": f"[CRITICAL] {payload['dag_id']}.{payload['task_id']} failed {payload['attempts']}x: {payload}"}
             ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",

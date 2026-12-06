@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import psycopg2
-from psycopg2.extras import execute_values
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DecimalType
@@ -323,58 +322,108 @@ def write_silver_to_minio(snapshot_df: DataFrame, silver_bucket: str) -> str:
 
 
 def sync_partition_to_postgres(snapshot_df: DataFrame, snapshot_dt: date) -> int:
-    """Atomically replace one `snapshot_date` partition in PostgreSQL `silver.account_snapshots`."""
-    rows = [
-        (
-            r["snapshot_date"],
-            r["account_id"],
-            r["customer_id"],
-            r["account_type"],
-            r["status"],
-            r["balance"],
-            r["credit_limit"],
-            r["daily_txn_count"],
-            r["daily_txn_amount"],
-            r["daily_credit_amount"],
-            r["daily_debit_amount"],
-            r["kyc_status"],
-            bool(r["dq_ojk_compliant"]),
-            r["_run_id"],
-            r["_processed_at"],
-        )
-        for r in snapshot_df.collect()
+    """
+    Atomically replace one `snapshot_date` partition in PostgreSQL `silver.account_snapshots`
+    via distributed Spark JDBC into a per-run staging table (zero driver `collect()`).
+    """
+    pg_host = require_env("POSTGRES_HOST")
+    pg_port = os.getenv("POSTGRES_PORT", "5432")
+    pg_db = require_env("POSTGRES_DB")
+    pg_user = require_env("POSTGRES_USER")
+    pg_pass = require_env("POSTGRES_PASSWORD")
+    jdbc_url = f"jdbc:postgresql://{pg_host}:{pg_port}/{pg_db}?reWriteBatchedInserts=true"
+    staging_table = f"silver._stg_account_snapshots_{uuid.uuid4().hex[:8]}"
+
+    cols = [
+        "snapshot_date",
+        "account_id",
+        "customer_id",
+        "account_type",
+        "status",
+        "balance",
+        "credit_limit",
+        "daily_txn_count",
+        "daily_txn_amount",
+        "daily_credit_amount",
+        "daily_debit_amount",
+        "kyc_status",
+        "dq_ojk_compliant",
+        "_run_id",
+        "_processed_at",
     ]
+    col_list = ", ".join(cols)
 
     conn = psycopg2.connect(
-        host=require_env("POSTGRES_HOST"),
-        port=int(os.getenv("POSTGRES_PORT", "5432")),
-        dbname=require_env("POSTGRES_DB"),
-        user=require_env("POSTGRES_USER"),
-        password=require_env("POSTGRES_PASSWORD"),
+        host=pg_host,
+        port=int(pg_port),
+        dbname=pg_db,
+        user=pg_user,
+        password=pg_pass,
     )
     try:
         with conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM silver.account_snapshots WHERE snapshot_date = %s",
-                    (snapshot_dt,),
+                    f"CREATE UNLOGGED TABLE {staging_table} (LIKE silver.account_snapshots);"
                 )
-                execute_values(
-                    cur,
-                    """
-                    INSERT INTO silver.account_snapshots (
-                        snapshot_date, account_id, customer_id, account_type, status,
-                        balance, credit_limit, daily_txn_count, daily_txn_amount,
-                        daily_credit_amount, daily_debit_amount, kyc_status,
-                        dq_ojk_compliant, _run_id, _processed_at
-                    ) VALUES %s
-                    """,
-                    rows,
-                    page_size=1000,
-                )
-        return len(rows)
     finally:
         conn.close()
+
+    try:
+        # Tulis terdistribusi via Spark JDBC ke tabel staging (tanpa collect() ke driver)
+        (
+            snapshot_df.select(*cols)                                           # ──┐ Pilih kolom persis
+            .coalesce(4)                                                        #   │ Batasi koneksi PG
+            .write.format("jdbc")                                               #   │ Distributed JDBC
+            .mode("append")                                                     #   │ ke tabel staging
+            .option("url", jdbc_url)                                            #   │
+            .option("dbtable", staging_table)                                   #   │
+            .option("user", pg_user)                                            #   │
+            .option("password", pg_pass)                                        #   │
+            .option("driver", "org.postgresql.Driver")                          #   │
+            .option("batchsize", "10000")                                       #   │
+            .save()                                                             # ──┘
+        )
+
+        conn = psycopg2.connect(
+            host=pg_host,
+            port=int(pg_port),
+            dbname=pg_db,
+            user=pg_user,
+            password=pg_pass,
+        )
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(f"SELECT COUNT(*) FROM {staging_table};")
+                    staged_count = int(cur.fetchone()[0])
+                    cur.execute(
+                        "DELETE FROM silver.account_snapshots WHERE snapshot_date = %s",
+                        (snapshot_dt,),
+                    )
+                    cur.execute(
+                        f"INSERT INTO silver.account_snapshots ({col_list}) "
+                        f"SELECT {col_list} FROM {staging_table};"
+                    )
+                    cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
+            return staged_count
+        finally:
+            conn.close()
+    except Exception:
+        conn_clean = psycopg2.connect(
+            host=pg_host,
+            port=int(pg_port),
+            dbname=pg_db,
+            user=pg_user,
+            password=pg_pass,
+        )
+        try:
+            with conn_clean:
+                with conn_clean.cursor() as cur:
+                    cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
+        finally:
+            conn_clean.close()
+        raise
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:

@@ -10,8 +10,8 @@
 
 Solusi ini merancang dan mengimplementasikan platform data end-to-end untuk **NegaraBank** (4.2 juta nasabah, 8 juta rekening, > 60 juta transaksi, 50.000 clickstream events/detik, mandat audit OJK 6 bulan, batas anggaran USD 50.000/bulan):
 
-1. **Soal 1 (Pipeline Optimization & Orchestration):** Mengidentifikasi **8 masalah kritis** pada kode legacy, menulis ulang pipeline PySpark Silver yang incremental, idempotent, tervalidasi DQ & OJK (`pytest` 3/3 PASSED), serta mengorkestrasinya dengan **Airflow 3.4 Data-Aware `Asset`**, `DockerOperator` ke **Spark Standalone Cluster**, dan `SQLExecuteQueryOperator`.
-2. **Soal 2 (Advanced SQL & Regulatory Mart):** Membangun `gold.monthly_customer_health_scorecard` (`12.000` baris, `10.43 s`), `gold.fraud_detection_alerts` (`84.164` alerts, `28.42 s`), dan prosedur incremental refresh (`979.83 ms` vs `10.428.65 ms` full rebuild = **10.6x lebih cepat**).
+1. **Soal 1 (Pipeline Optimization & Orchestration):** Mengidentifikasi **8 masalah kritis** pada kode legacy, menulis ulang pipeline PySpark Silver yang incremental, idempotent, atomic staging publish (tanpa `collect()` ke driver), tervalidasi DQ & OJK (`pytest` 3/3 PASSED), serta mengorkestrasinya dengan **Airflow 3.4 Data-Aware `Asset`**, `retries=2` (alert tepat pada kegagalan ke-3), dan consumer DAG ML Credit Scoring (SLA <= 30 menit).
+2. **Soal 2 (Advanced SQL & Regulatory Mart):** Membangun `gold.monthly_customer_health_scorecard` (point-in-time balance akhir bulan & credit score per periode, `12.000` baris, **0 diff rows** parity dengan incremental), `gold.fraud_detection_alerts` (`85.243` alerts pada dataset demo lokal), dan prosedur incremental refresh atomik (benchmark lokal `10.6x` lebih cepat untuk 1 bulan vs full rebuild).
 3. **Soal 3 (Platform Architecture AWS):** Merancang platform AWS Lakehouse (`ap-southeast-3`) dengan estimasi biaya **USD 39.000/bulan** (buffer 22% di bawah batas USD 50.000/bulan), pipeline real-time Kafka 50.000 evt/s + Hot/Warm/Cold tiering, dan column-level lineage (OpenLineage + Unity Catalog + DataHub).
 
 ---
@@ -32,22 +32,24 @@ Referensi detail: [`Docs/SOAL-1A-PIPELINE-AUDIT.md`](SOAL-1A-PIPELINE-AUDIT.md)
 | 7 | **Governance** | Bypass Bronze langsung ke Oracle OLTP tanpa audit metadata/logging. | Risiko degradasi OLTP; tidak ada audit trail raw OJK. | Medallion 1-arah (`Bronze -> Silver`), kolom `_run_id` & `_processed_at`, OpenLineage hook. |
 | 8 | **Data Quality** | Nol validasi sebelum write ke Silver. | Data duplikat/korup langsung masuk BI, ML, dan OJK. | DQ gate wajib: row count sanity, unique `account_id`, balance reconciliation, flag `dq_ojk_compliant`. |
 
-### 1b. Rewrite Production-Grade PySpark & DRY Architecture
-- **Kode Utama:** [`pipelines/silver/account_snapshots.py`](../pipelines/silver/account_snapshots.py)
-- **Utilitas Terpusat (DRY):** [`pipelines/common/spark_utils.py`](../pipelines/common/spark_utils.py) dipakai oleh seluruh 11 script Bronze, Silver, dan Gold (mengelola `require_env()`, `configure_logging()`, `build_spark_session()`, AQE, S3A MinIO, dynamic overwrite, dan optional OpenLineage).
+### 1b. Rewrite Production-Grade PySpark, DRY Utils & Atomic Staging Publish
+- **Kode Utama:** [`pipelines/silver/account_snapshots.py`](../pipelines/silver/account_snapshots.py) & [`pipelines/silver/publish_silver_to_postgres.py`](../pipelines/silver/publish_silver_to_postgres.py)
+  - Sinkronisasi ke PostgreSQL dilakukan melalui **distributed Spark JDBC ke tabel staging per-run (`UNLOGGED`)**, divalidasi, lalu diganti secara atomik dalam 1 transaksi (tanpa `collect()` ke memori driver dan tanpa pre-load `TRUNCATE` yang berisiko mengosongkan tabel saat gagal).
+- **Utilitas Terpusat (DRY):** [`pipelines/common/spark_utils.py`](../pipelines/common/spark_utils.py) dipakai seluruh 11 script Bronze, Silver, dan Gold (`require_env()`, `configure_logging()`, `build_spark_session()`, AQE, S3A MinIO, dynamic overwrite, dan optional OpenLineage).
 - **Unit & Integration Tests:** [`pipelines/silver/tests/test_account_snapshots.py`](../pipelines/silver/tests/test_account_snapshots.py)
   - Hasil verifikasi live (`pytest -v`): **3/3 PASSED** (`test_completed_filter_and_ojk_compliance`, `test_dq_fails_on_duplicate_account`, `test_idempotent_partition_overwrite`).
 
-### 1c. Orkestrasi Airflow 3.4, SLA <= 30 Menit & Data-Aware Assets
-- **Kode DAG:**
-  - [`orchestration/dags/bronze_ingestion_dag.py`](../orchestration/dags/bronze_ingestion_dag.py) (7 tabel Bronze paralel, cron `00:30 WIB`, emit `Asset("s3://negarabank-bronze/ready")`).
-  - [`orchestration/dags/silver_transformation_dag.py`](../orchestration/dags/silver_transformation_dag.py) (dipicu `BRONZE_READY_ASSET`, 7 tabel Silver paralel -> `verify_silver_dq_gate` -> `TriggerDagRunOperator` ke ML Credit Scoring SLA <= 30 menit, emit `Asset("s3://negarabank-silver/ready")`).
-  - [`orchestration/dags/gold_reporting_dag.py`](../orchestration/dags/gold_reporting_dag.py) (dipicu `SILVER_READY_ASSET`, Hybrid Gold MinIO + PostgreSQL via `SQLExecuteQueryOperator`).
-  - [`orchestration/dags/_spark_operator.py`](../orchestration/dags/_spark_operator.py) (`DockerOperator` submit ke `spark://spark-master:7077`, retry 3x exponential backoff, `alert_engineer_after_max_retries` hanya setelah percobaan ke-3 gagal).
+### 1c. Orkestrasi Airflow 3.4, Data-Aware Assets & SLA <= 30 Menit
+- **Kode DAG (4 DAG Terverifikasi):**
+  - [`orchestration/dags/bronze_ingestion_dag.py`](../orchestration/dags/bronze_ingestion_dag.py): 7 tabel Bronze paralel, cron `00:30 WIB`, emit `BRONZE_READY_ASSET` (`s3://negarabank-bronze/ready`) dengan metadata `snapshot_date` & `ready_at`.
+  - [`orchestration/dags/silver_transformation_dag.py`](../orchestration/dags/silver_transformation_dag.py): dipicu `BRONZE_READY_ASSET`, membaca tanggal bisnis via `resolve_business_date` (aman untuk run Asset tanpa `ds`), menjalankan 7 tabel Silver -> `verify_silver_dq_gate` (cek nyata jumlah baris PostgreSQL) -> `TriggerDagRunOperator` dengan `trigger_run_id` deterministik ke ML Credit Scoring -> emit `SILVER_READY_ASSET`.
+  - [`orchestration/dags/credit_scoring_ml_dag.py`](../orchestration/dags/credit_scoring_ml_dag.py): consumer DAG `negarabank_databricks_credit_scoring_ml` yang memverifikasi partisi Silver dan mengukur latensi SLA nyata (`ready_at` -> intake `<= 1800 s`).
+  - [`orchestration/dags/gold_reporting_dag.py`](../orchestration/dags/gold_reporting_dag.py): dipicu `SILVER_READY_ASSET`, Hybrid Gold MinIO (`DockerOperator`) + PostgreSQL (`SQLExecuteQueryOperator`).
+  - [`orchestration/dags/_spark_operator.py`](../orchestration/dags/_spark_operator.py): `retries=2` (1 percobaan awal + 2 retry = 3 total percobaan sebelum `alert_engineer_after_max_retries` terpicu).
 - **Bukti Verifikasi Live:**
-  - `airflow dags reserialize`: 3 DAG terdaftar, 0 import errors, 2 `Asset` aktif (`s3://negarabank-bronze/ready`, `s3://negarabank-silver/ready`).
+  - `airflow dags reserialize`: 4 DAG terdaftar, 0 import errors, 2 `Asset` aktif.
   - Live run `ingest_bronze_customers` via `DockerOperator` ke Spark Standalone Cluster (`app-20261206060144-0000`): `FINISHED`, 2 cores, 5.000 baris ke MinIO Bronze, `new_state=success`.
-  - Live run `refresh_gold_health_incremental` via `SQLExecuteQueryOperator`: `new_state=success` (~7.6 s).
+  - Live run Silver DQ gate + ML consumer (`2026-02-28`): `records_available = 7954`, `sla_compliant = True`, exit code 0.
 
 ---
 
@@ -55,58 +57,62 @@ Referensi detail: [`Docs/SOAL-1A-PIPELINE-AUDIT.md`](SOAL-1A-PIPELINE-AUDIT.md)
 
 ### 2d. Monthly Customer Health Scorecard
 - **Kode SQL:** [`pipelines/gold/monthly_customer_health_scorecard.sql`](../pipelines/gold/monthly_customer_health_scorecard.sql)
-- **Implementasi:** Materialized View di atas `silver.*` menghitung total saldo, perubahan saldo MoM (`LAG`), conditional aggregation per tipe transaksi, rata-rata `amount_abs` per `channel`, rasio utilisasi kredit (`credit_limit > 0`), dan `risk_flag` OJK.
-- **Verifikasi Live:** `12.000` baris selesai dalam `10.43 s`.
+- **Definisi Metrik Akurat:**
+  - Saldo bulanan mengambil **snapshot terakhir yang valid per rekening per bulan** (`DISTINCT ON (account_id, report_month) ORDER BY snapshot_date DESC`) agar beberapa snapshot harian dalam bulan yang sama tidak pernah terjumlah ganda.
+  - Credit score menggunakan `LEFT JOIN LATERAL` dengan `score_date < report_month + 1 month` sehingga skor bulan depan tidak pernah bocor ke bulan laporan sebelumnya.
+- **Verifikasi Live & Audit Fixture:**
+  - Dataset demo lokal: `23.862` snapshot (3 tanggal) -> `12.000` baris scorecard, **0 diff rows** parity antara Materialized View dan Incremental.
+  - Fixture uji (saldo `100` pada 30 Jan + `120` pada 31 Jan, skor Feb PD `0.50`): MV & Incremental keduanya menghasilkan `120.00`, `PD = 0.1000`, `risk_flag = false`.
 
 ### 2e. Fraud Detection Alerts
 - **Kode SQL:** [`pipelines/gold/fraud_detection_alerts.sql`](../pipelines/gold/fraud_detection_alerts.sql)
-- **Implementasi:** Mendeteksi 3 pola anomali transaksi:
-  1. `HIGH_VELOCITY_1H` (window `RANGE BETWEEN INTERVAL '1 hour' PRECEDING AND CURRENT ROW`): `25` alerts.
-  2. `MULTI_CITY_SAME_DAY` (3+ kota berbeda di hari yang sama): `83.936` alerts.
-  3. `ANOMALOUS_AMOUNT_3X` (nominal > 3x rata-rata 30 hari nasabah): `203` alerts.
-- **Verifikasi Live:** Total `84.164` alerts selesai dalam `28.42 s`.
+- **Implementasi & Hasil Dataset Demo Lokal (`85.243` total alerts):**
+  1. `HIGH_VELOCITY_1H` (window `RANGE` 1 jam, >= 5 transaksi): `25` alerts.
+  2. `MULTI_CITY_SAME_DAY` (>= 3 kota berbeda di hari yang sama): `83.936` alerts. *Catatan transparansi demo:* karena dataset sumber tidak memiliki kolom kota merchant, `silver.merchant_locations` di sandbox lokal dipetakan deterministik dari hash `reference_id`; pada produksi digantikan master data lokasi merchant resmi.
+  3. `ANOMALOUS_AMOUNT_3X` (nominal > 3x rata-rata 30 hari sebelumnya, `prior_30d_txn_count >= 1` sesuai ambang soal): `1.282` alerts. Terverifikasi pada fixture uji (transaksi `10` diikuti `40` menghasilkan `1` alert).
 
 ### 2f. Strategi Optimasi Materialisasi & Incremental Refresh
 - **Dokumen Analisis:** [`Docs/SOAL-2F-OPTIMIZATION-STRATEGY.md`](SOAL-2F-OPTIMIZATION-STRATEGY.md)
 - **DDL & Procedure:** [`pipelines/gold/incremental_refresh_strategy.sql`](../pipelines/gold/incremental_refresh_strategy.sql)
-- **Keputusan:** Memilih **dbt Incremental Models** (di produksi Databricks SQL / Delta Lake) dibandingkan Snowflake Dynamic Tables (vendor lock-in) dan PostgreSQL Materialized Views (full rebuild 30-45 menit).
-- **Benchmark Live PostgreSQL:**
-  - Full Rebuild: `10.428.65 ms`
-  - Incremental Upsert (`CALL gold.refresh_customer_health_incremental('2026-01-01')`): `979.83 ms` (**10.6x lebih cepat**, 100% idempotent).
+- **Keputusan:** Memilih **dbt Incremental Models** (di produksi Databricks SQL / Delta Lake) dibanding Snowflake Dynamic Tables (vendor lock-in) dan PostgreSQL Materialized Views (full rebuild 30-45 menit).
+- **Atomisitas & Benchmark Demo Lokal:**
+  - Prosedur `gold.refresh_customer_health_incremental` melakukan `DELETE` + `INSERT` bulan target + sinkronisasi MoM bulan berikutnya dalam **1 transaksi atomik** (penghapusan nasabah di sumber tercermin bersih, `remaining_rows_after_delete = 0`).
+  - Benchmark lokal (dataset demo `23.862` snapshot, `12.000` baris scorecard): Full Rebuild `10.428.65 ms` vs Incremental 1 bulan `979.83 ms` (**10.6x lebih cepat**, 0 diff rows parity).
 
 ---
 
 ## Soal 3 — Platform Architecture: NegaraBank AWS Lakehouse
 
-Referensi detail & diagram lengkap: [`Docs/ARSITEKTUR-END-TO-END.md`](ARSITEKTUR-END-TO-END.md)
+Referensi detail & flow diagram: [`Docs/ARSITEKTUR-END-TO-END.md`](ARSITEKTUR-END-TO-END.md), [`Docs/arch-prod.md`](arch-prod.md), [`Docs/lokal-diagram.md`](lokal-diagram.md).
 
 ### 3g. Arsitektur Produksi AWS & Estimasi Biaya (<= USD 50.000/bulan)
 
 ```text
-[Sources]                  [Ingestion]            [AWS S3 Delta Lakehouse]         [Serving & Consumers]
-Oracle Core (Read Rep.) -> AWS DMS (CDC)       -> Bronze (Raw + Audit)          -> Databricks SQL / RDS PG (OJK Mart)
-Mobile App (50K evt/s)  -> Amazon MSK (Kafka)  -> Silver (Cleansed + OJK Mask)  -> Databricks ML (Credit Scoring <= 30m)
-Zendesk / Braze / Ads   -> Airbyte on ECS      -> Gold (Clickstream + KPI)      -> BI Dashboard & DGQA Governance
+[Sources]                  [Ingestion]            [AWS S3 Landing -> Delta Lakehouse]     [Serving & Consumers]
+Oracle Core (Read Rep.) -> AWS DMS (CSV/Parquet) -> S3 Landing -> Databricks Bronze Delta -> Databricks SQL / RDS PG (OJK Mart)
+Mobile App (50K evt/s)  -> Amazon MSK (Kafka)    -> Structured Streaming -> Silver Delta  -> Databricks ML (Credit Scoring <= 30m)
+Zendesk / Braze / Ads   -> Airbyte on ECS        -> S3 Landing -> Gold Delta              -> BI Dashboard & DGQA Governance
 ```
 
-| Komponen AWS (`ap-southeast-3`) | Spesifikasi Ringkas | Estimasi / Bulan |
+| Komponen AWS (`ap-southeast-3`) | Spesifikasi & Asumsi Sizing | Estimasi / Bulan |
 | :--- | :--- | ---: |
-| Amazon MSK (Kafka) | 3 broker `kafka.m5.2xlarge` Multi-AZ + 10 TB EBS | USD 4.200 |
-| AWS DMS + Airbyte ECS | `dms.r5.large` Multi-AZ + 2 task Fargate | USD 800 |
-| Amazon S3 + Lifecycle | ~80 TB Hot/Warm + ~150 TB Glacier (retensi OJK 5 thn) | USD 2.500 |
-| Databricks Compute (ELT + Stream) | Streaming autoscaling + nightly Spot workers | USD 16.500 |
-| Databricks ML Credit Scoring | Scheduled scoring (SLA <= 30m) + retraining | USD 5.500 |
+| Amazon MSK (Kafka) | 3x `kafka.m5.2xlarge` Multi-AZ, ~1 KB/evt, avg 15K / peak 50K evt/s, RF=3, retensi 7 hari | USD 4.200 |
+| AWS DMS + Airbyte ECS | `dms.r5.large` Multi-AZ (CSV/Parquet ke S3 landing) + 2 Fargate tasks | USD 800 |
+| Amazon S3 + Lifecycle | ~80 TB Hot/Warm + ~150 TB Glacier (retensi OJK 5 thn, lintas AZ minimal) | USD 2.500 |
+| Databricks Compute (ELT + Stream) | Streaming 24x7 autoscaling + nightly Spot jobs (~450 DBU-jam/hari) | USD 16.500 |
+| Databricks ML Credit Scoring | Scheduled scoring (SLA <= 30m) + weekly retraining | USD 5.500 |
 | Serving SQL / Regulatory Mart | Databricks SQL Serverless / RDS PG + dbt incremental | USD 6.000 |
-| Orchestration, Governance & Sec | MWAA, DataHub ECS, Secrets Manager, KMS, CloudWatch | USD 3.500 |
-| **TOTAL ESTIMASI** | **Buffer 22% (USD 11.000/bln) di bawah USD 50.000/bln** | **USD 39.000 / bulan** |
+| Orchestration, Governance & Sec | MWAA, DataHub ECS, Secrets Manager, KMS, CloudWatch, VPC PrivateLink | USD 3.500 |
+| **TOTAL ESTIMASI** | **Buffer 22% (USD 11.000/bln) di bawah batas USD 50.000/bln** | **USD 39.000 / bulan** |
 
-### 3h. Real-Time Clickstream (50.000 evt/s) & Tiering Storage
-1. **Ingestion & Stream-Static Join:** Amazon MSK 48 partisi (key=`customer_id`, Avro + Schema Registry) -> Spark Structured Streaming micro-batch 30 detik (`withWatermark("event_timestamp", "10 minutes")`, dedup `event_id`) -> join dengan `silver.account_snapshots` Soal 1 (implementasi batch ekuivalen terbukti di [`pipelines/gold/customer_engagement_metrics.py`](../pipelines/gold/customer_engagement_metrics.py)).
-2. **Storage Tiering:**
-   - **Hot (0-30 hari):** S3 Standard Delta Lake (compacted 128-256 MB, Liquid Clustering `event_date, customer_id`).
+### 3h. Real-Time Clickstream (50.000 evt/s), Replay & Tiering Storage
+1. **Stream-Static Join & Replay:** Amazon MSK 48 partisi (key=`customer_id`, Avro + Schema Registry) -> Spark Structured Streaming micro-batch 30 detik (`withWatermark("event_timestamp", "10 minutes")`, checkpoint S3 untuk replay deterministik pasca outage) -> join dengan versi `silver.account_snapshots` terakhir yang sudah lolos DQ (di-refresh tiap siklus harian; bukti join batch lokal pada [`pipelines/gold/customer_engagement_metrics.py`](../pipelines/gold/customer_engagement_metrics.py)).
+2. **Tiering & Pemulihan Cold:**
+   - **Hot (0-30 hari):** S3 Standard Delta Lake (compacted 128-256 MB, Liquid Clustering).
    - **Warm (31-365 hari):** S3 Intelligent-Tiering / Standard-IA (ZSTD).
-   - **Cold (1-5 tahun, retensi OJK):** S3 Glacier Instant Retrieval / Deep Archive (hemat > 80% biaya storage).
+   - **Cold (1-5 tahun, retensi OJK):** S3 Glacier Instant Retrieval / Deep Archive (pemulihan audit ad-hoc via S3 Restore Object API: Expedited 1-5 menit untuk Instant/Flexible atau Standard 3-5 jam ke temporary prefix untuk re-query Spark).
 
 ### 3i. Column-Level Lineage (Mandat OJK 6 Bulan)
-1. **Spark Layer:** Hook OpenLineage sudah terpasang langsung pada [`pipelines/common/spark_utils.py`](../pipelines/common/spark_utils.py) (`OPENLINEAGE_ENABLED=true` mengaktifkan `OpenLineageSparkListener`).
-2. **SQL & Catalog Layer:** Digabungkan dengan **Databricks Unity Catalog** (RBAC + dynamic PII masking) + **dbt `manifest.json`** + **DataHub** sehingga tim DGQA dapat menelusuri setiap kolom end-to-end dari `Oracle -> Bronze -> Silver -> Gold -> BI Dashboard`.
+1. **Jalur Kolom Konkret End-to-End:**
+   `Oracle.accounts.balance` --(AWS DMS metadata)--> `bronze.accounts.balance` --(OpenLineage Spark Listener pada [`pipelines/common/spark_utils.py`](../pipelines/common/spark_utils.py))--> `silver.account_snapshots.balance` --(dbt `manifest.json` + Unity Catalog)--> `gold.monthly_customer_health_scorecard.total_balance` --(BI Connector)--> `Dashboard / Laporan Bulanan OJK`.
+2. **Governance Portal:** Seluruh metadata disatukan ke **DataHub** dan dikontrol akses/masking PII-nya oleh **Databricks Unity Catalog** untuk tim DGQA.

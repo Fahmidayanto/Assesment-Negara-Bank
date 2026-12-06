@@ -8,12 +8,12 @@ verifies readiness at `verify_silver_dq_gate`, and immediately triggers Credit S
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any
 
 from airflow import DAG
-from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.providers.postgres.hooks.postgres import PostgresHook
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
 
@@ -22,24 +22,59 @@ from _spark_operator import (
     SILVER_READY_ASSET,
     alert_engineer_after_max_retries,
     build_spark_docker_task,
+    resolve_business_date,
 )
 
 logger = logging.getLogger("negarabank.airflow.silver_transformation_dag")
 
 
-def verify_silver_freshness_and_sla(snapshot_date: str, **_: Any) -> None:
-    """Post-write gate confirming core Silver partitions are ready before triggering ML."""
-    logger.info(
-        "Core Silver partitions for snapshot_date=%s verified ready; releasing Credit Scoring trigger.",
-        snapshot_date,
+def verify_silver_freshness_and_sla(snapshot_date: str, **_: Any) -> str:
+    """
+    Post-write readiness gate: verifies silver.account_snapshots partition rows > 0
+    in PostgreSQL before releasing Credit Scoring ML trigger, and returns `ready_at`.
+    """
+    hook = PostgresHook(postgres_conn_id="negarabank_postgres")
+    row = hook.get_first(
+        "SELECT COUNT(*) FROM silver.account_snapshots WHERE snapshot_date = %s::DATE;",
+        parameters=(snapshot_date,),
     )
+    row_count = int(row[0]) if row else 0
+    if row_count <= 0:
+        raise ValueError(
+            f"Silver readiness gate FAILED: 0 rows in silver.account_snapshots for snapshot_date={snapshot_date}"
+        )
+    ready_at = datetime.now(timezone.utc).isoformat()
+    logger.info(
+        "Silver DQ gate PASSED: snapshot_date=%s | rows=%d | ready_at=%s",
+        snapshot_date,
+        row_count,
+        ready_at,
+    )
+    return ready_at
+
+
+def publish_silver_ready_asset(
+    snapshot_date: str,
+    ready_at: str,
+    outlet_events: Any = None,
+    **_: Any,
+) -> dict[str, str]:
+    """Attach snapshot_date, silver_path, and ready_at metadata to SILVER_READY_ASSET."""
+    meta = {
+        "snapshot_date": snapshot_date,
+        "silver_path": f"s3://negarabank-silver/account_snapshots/snapshot_date={snapshot_date}",
+        "ready_at": ready_at,
+    }
+    if outlet_events is not None:
+        outlet_events[SILVER_READY_ASSET].extra = meta
+    return meta
 
 
 default_args = {
     "owner": "data-engineering",
     "depends_on_past": False,
     "email_on_failure": False,
-    "retries": 3,
+    "retries": 2,  # 1 percobaan awal + 2 retry = 3 total percobaan sebelum alert engineer
     "retry_delay": timedelta(minutes=5),
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(minutes=20),
@@ -57,21 +92,26 @@ with DAG(
     max_active_runs=1,
     tags=["negarabank", "silver", "ojk", "credit-scoring"],
 ) as dag:
-    start = EmptyOperator(task_id="start_silver_elt")
+    start = PythonOperator(
+        task_id="resolve_business_date",
+        python_callable=resolve_business_date,
+    )
 
-    # 1. Core Silver tables (incremental {{ ds }} utk account_snapshots & transactions)
+    biz_date = "{{ ti.xcom_pull(task_ids='resolve_business_date') }}"
+
+    # 1. Core Silver tables (incremental business date dari Asset metadata / conf / ds)
     core_silver_tasks = [
         build_spark_docker_task(
             "silver_account_snapshots",
             "pipelines/silver/account_snapshots.py",
-            extra_args="--snapshot-date {{ ds }} --source-mode bronze_s3",
+            extra_args=f"--snapshot-date {biz_date} --source-mode bronze_s3",
             driver_mem="2g",
             timeout_minutes=45,
         ),
         build_spark_docker_task(
             "silver_transactions",
             "pipelines/silver/transactions.py",
-            extra_args="--txn-date {{ ds }}",
+            extra_args=f"--txn-date {biz_date}",
             driver_mem="2g",
             timeout_minutes=45,
         ),
@@ -84,7 +124,7 @@ with DAG(
         build_spark_docker_task(
             "silver_app_events",
             "pipelines/silver/app_events.py",
-            extra_args="--event-date {{ ds }}",
+            extra_args=f"--event-date {biz_date}",
             driver_mem="2g",
         ),
         build_spark_docker_task("silver_support_tickets", "pipelines/silver/support_tickets.py"),
@@ -94,20 +134,22 @@ with DAG(
         ),
     ]
 
-    # 3. Gerbang verifikasi readiness sebelum memicu tim Credit Scoring
+    # 3. Gerbang verifikasi readiness nyata sebelum memicu tim Credit Scoring
     verify_silver_dq_gate = PythonOperator(
         task_id="verify_silver_dq_gate",
         python_callable=verify_silver_freshness_and_sla,
-        op_kwargs={"snapshot_date": "{{ ds }}"},
+        op_kwargs={"snapshot_date": biz_date},
     )
 
-    # 4. Trigger event-driven pipeline Credit Scoring ML <= 30 menit pasca siap
+    # 4. Trigger event-driven pipeline Credit Scoring ML <= 30 menit pasca siap (idempotent run_id)
     trigger_credit_scoring_ml = TriggerDagRunOperator(
         task_id="trigger_credit_scoring_ml",
         trigger_dag_id="negarabank_databricks_credit_scoring_ml",
+        trigger_run_id=f"ml_credit_scoring_{biz_date}",
         conf={
-            "snapshot_date": "{{ ds }}",
-            "silver_path": "s3://negarabank-silver/account_snapshots/snapshot_date={{ ds }}",
+            "snapshot_date": biz_date,
+            "silver_path": f"s3://negarabank-silver/account_snapshots/snapshot_date={biz_date}",
+            "ready_at": "{{ ti.xcom_pull(task_ids='verify_silver_dq_gate') }}",
             "triggered_by": "negarabank_silver_transformation",
         },
         wait_for_completion=False,
@@ -115,8 +157,13 @@ with DAG(
         execution_timeout=timedelta(minutes=30),
     )
 
-    end = EmptyOperator(
+    end = PythonOperator(
         task_id="end_silver_elt",
+        python_callable=publish_silver_ready_asset,
+        op_kwargs={
+            "snapshot_date": biz_date,
+            "ready_at": "{{ ti.xcom_pull(task_ids='verify_silver_dq_gate') }}",
+        },
         outlets=[SILVER_READY_ASSET],
     )
 

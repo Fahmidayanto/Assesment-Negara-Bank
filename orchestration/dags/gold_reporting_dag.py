@@ -13,11 +13,13 @@ from datetime import datetime, timedelta
 from airflow import DAG
 from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
 from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.providers.standard.operators.python import PythonOperator
 
 from _spark_operator import (
     SILVER_READY_ASSET,
     alert_engineer_after_max_retries,
     build_spark_docker_task,
+    resolve_business_date,
 )
 
 
@@ -36,7 +38,7 @@ default_args = {
     "owner": "data-engineering",
     "depends_on_past": False,
     "email_on_failure": False,
-    "retries": 3,
+    "retries": 2,  # 1 percobaan awal + 2 retry = 3 total percobaan sebelum alert engineer
     "retry_delay": timedelta(minutes=5),
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(minutes=20),
@@ -54,21 +56,25 @@ with DAG(
     max_active_runs=1,
     tags=["negarabank", "gold", "ojk", "regulatory", "clickstream"],
 ) as dag:
-    start = EmptyOperator(task_id="start_gold_reporting")
+    start = PythonOperator(
+        task_id="resolve_business_date",
+        python_callable=resolve_business_date,
+    )
     end = EmptyOperator(task_id="end_gold_reporting")
+    biz_date = "{{ ti.xcom_pull(task_ids='resolve_business_date') }}"
 
     # Path A: Gold Lakehouse MinIO (Q3h — Big Data Clickstream Analytics)
     gold_minio_tasks = [
         build_spark_docker_task(
             "gold_app_session_analytics",
             "pipelines/gold/app_session_analytics.py",
-            extra_args="--event-date {{ ds }}",
+            extra_args=f"--event-date {biz_date}",
             driver_mem="2g",
         ),
         build_spark_docker_task(
             "gold_customer_engagement_metrics",
             "pipelines/gold/customer_engagement_metrics.py",
-            extra_args="--snapshot-date {{ ds }}",
+            extra_args=f"--snapshot-date {biz_date}",
             driver_mem="2g",
         ),
     ]
@@ -102,7 +108,7 @@ with DAG(
     refresh_gold_postgres_tasks = [
         _postgres_gold_task(
             "refresh_gold_health_incremental",
-            "CALL gold.refresh_customer_health_incremental('{{ ds }}');",
+            f"CALL gold.refresh_customer_health_incremental('{biz_date}');",
         ),
         _postgres_gold_task(
             "refresh_gold_fraud_alerts",

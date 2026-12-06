@@ -48,12 +48,31 @@ CREATE OR REPLACE PROCEDURE gold.refresh_customer_health_incremental(p_report_mo
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    v_month_start  DATE := DATE_TRUNC('month', p_report_month)::DATE;
-    v_month_end    DATE := (DATE_TRUNC('month', p_report_month) + INTERVAL '1 month')::DATE;
-    v_prev_month   DATE := (DATE_TRUNC('month', p_report_month) - INTERVAL '1 month')::DATE;
-    v_rows_upserted INTEGER;
+    v_month_start   DATE := DATE_TRUNC('month', p_report_month)::DATE;
+    v_month_end     DATE := (DATE_TRUNC('month', p_report_month) + INTERVAL '1 month')::DATE;
+    v_prev_month    DATE := (DATE_TRUNC('month', p_report_month) - INTERVAL '1 month')::DATE;
+    v_next_month    DATE := (DATE_TRUNC('month', p_report_month) + INTERVAL '1 month')::DATE;
+    v_rows_inserted INTEGER;
 BEGIN
-    WITH curr_balances AS (
+    -- Atomik dalam 1 transaksi: hapus baris bulan target agar penghapusan nasabah di sumber tercermin
+    DELETE FROM gold.customer_health_scorecard_incremental
+    WHERE report_month = v_month_start;
+
+    WITH curr_month_end_accounts AS (
+        -- Ambil HANYA snapshot terakhir per rekening pada bulan target (point-in-time balance)
+        SELECT DISTINCT ON (s.account_id)
+            s.account_id,
+            s.customer_id,
+            s.account_type,
+            s.balance,
+            s.credit_limit,
+            s.dq_ojk_compliant
+        FROM silver.account_snapshots s
+        WHERE s.snapshot_date >= v_month_start
+          AND s.snapshot_date < v_month_end
+        ORDER BY s.account_id, s.snapshot_date DESC
+    ),
+    curr_balances AS (
         SELECT
             s.customer_id,
             v_month_start                                                       AS report_month,
@@ -62,27 +81,33 @@ BEGIN
             SUM(s.balance) FILTER (WHERE s.account_type = 'CREDIT_CARD')        AS cc_balance,
             SUM(s.credit_limit) FILTER (WHERE s.account_type = 'CREDIT_CARD')   AS cc_credit_limit,
             BOOL_AND(s.dq_ojk_compliant)                                        AS is_ojk_compliant
-        FROM silver.account_snapshots s
-        WHERE s.snapshot_date >= v_month_start
-          AND s.snapshot_date < v_month_end
+        FROM curr_month_end_accounts s
         GROUP BY s.customer_id
     ),
+    prev_month_end_accounts AS (
+        -- Fallback point-in-time bulan sebelumnya dari Silver jika Gold belum terisi
+        SELECT DISTINCT ON (s.account_id)
+            s.account_id,
+            s.customer_id,
+            s.balance
+        FROM silver.account_snapshots s
+        WHERE s.snapshot_date >= v_prev_month
+          AND s.snapshot_date < v_month_start
+        ORDER BY s.account_id, s.snapshot_date DESC
+    ),
     prev_balances AS (
-        -- Baca saldo bulan sebelumnya dari tabel Gold incremental (fallback ke Silver jika belum ada)
         SELECT customer_id, total_balance AS prev_month_balance
         FROM gold.customer_health_scorecard_incremental
         WHERE report_month = v_prev_month
         UNION ALL
         SELECT s.customer_id, SUM(s.balance) AS prev_month_balance
-        FROM silver.account_snapshots s
-        WHERE s.snapshot_date >= v_prev_month
-          AND s.snapshot_date < v_month_start
-          AND NOT EXISTS (
-              SELECT 1
-              FROM gold.customer_health_scorecard_incremental g
-              WHERE g.report_month = v_prev_month
-                AND g.customer_id = s.customer_id
-          )
+        FROM prev_month_end_accounts s
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM gold.customer_health_scorecard_incremental g
+            WHERE g.report_month = v_prev_month
+              AND g.customer_id = s.customer_id
+        )
         GROUP BY s.customer_id
     ),
     account_owner AS (
@@ -90,8 +115,6 @@ BEGIN
             account_id,
             customer_id
         FROM silver.account_snapshots
-        WHERE snapshot_date >= v_month_start
-          AND snapshot_date < v_month_end
         ORDER BY account_id, snapshot_date DESC
     ),
     month_txns AS (
@@ -119,6 +142,7 @@ BEGIN
         GROUP BY ao.customer_id
     ),
     latest_score AS (
+        -- Credit score terbaru yang berlaku PADA/SEBELUM akhir bulan laporan (identik dengan MV 2d)
         SELECT DISTINCT ON (customer_id)
             customer_id,
             credit_score,
@@ -187,35 +211,33 @@ BEGIN
             OR COALESCE(mom_balance_pct_change, 0) < -0.30
         )                                                                       AS risk_flag,
         NOW()                                                                   AS _refreshed_at
-    FROM staged
-    ON CONFLICT (customer_id, report_month) DO UPDATE SET
-        segment                  = EXCLUDED.segment,
-        kyc_status               = EXCLUDED.kyc_status,
-        total_accounts           = EXCLUDED.total_accounts,
-        total_balance            = EXCLUDED.total_balance,
-        prev_month_balance       = EXCLUDED.prev_month_balance,
-        mom_balance_change       = EXCLUDED.mom_balance_change,
-        mom_balance_pct_change   = EXCLUDED.mom_balance_pct_change,
-        total_completed_txns     = EXCLUDED.total_completed_txns,
-        txn_cnt_debit            = EXCLUDED.txn_cnt_debit,
-        txn_cnt_credit           = EXCLUDED.txn_cnt_credit,
-        txn_cnt_transfer_in      = EXCLUDED.txn_cnt_transfer_in,
-        txn_cnt_transfer_out     = EXCLUDED.txn_cnt_transfer_out,
-        txn_cnt_payment          = EXCLUDED.txn_cnt_payment,
-        txn_cnt_fee              = EXCLUDED.txn_cnt_fee,
-        avg_amt_mobile_app       = EXCLUDED.avg_amt_mobile_app,
-        avg_amt_web              = EXCLUDED.avg_amt_web,
-        avg_amt_qris             = EXCLUDED.avg_amt_qris,
-        avg_amt_atm_network      = EXCLUDED.avg_amt_atm_network,
-        avg_amt_auto_debit       = EXCLUDED.avg_amt_auto_debit,
-        credit_utilization_ratio = EXCLUDED.credit_utilization_ratio,
-        credit_score             = EXCLUDED.credit_score,
-        probability_of_default   = EXCLUDED.probability_of_default,
-        is_ojk_compliant         = EXCLUDED.is_ojk_compliant,
-        risk_flag                = EXCLUDED.risk_flag,
-        _refreshed_at            = EXCLUDED._refreshed_at;
+    FROM staged;
 
-    GET DIAGNOSTICS v_rows_upserted = ROW_COUNT;
-    RAISE NOTICE 'Incremental refresh selesai untuk report_month=% | rows_upserted=%', v_month_start, v_rows_upserted;
+    GET DIAGNOSTICS v_rows_inserted = ROW_COUNT;
+
+    -- Sinkronkan basis MoM bulan berikutnya jika bulan target dikoreksi/backfill
+    UPDATE gold.customer_health_scorecard_incremental nxt
+    SET
+        prev_month_balance     = cur.total_balance,
+        mom_balance_change     = nxt.total_balance - cur.total_balance,
+        mom_balance_pct_change = ROUND(
+            (nxt.total_balance - cur.total_balance) / NULLIF(cur.total_balance, 0),
+            4
+        ),
+        risk_flag = (
+            COALESCE(nxt.credit_utilization_ratio, 0) > 0.80
+            OR COALESCE(nxt.probability_of_default, 0) > 0.30
+            OR COALESCE(
+                ROUND((nxt.total_balance - cur.total_balance) / NULLIF(cur.total_balance, 0), 4),
+                0
+            ) < -0.30
+        ),
+        _refreshed_at = NOW()
+    FROM gold.customer_health_scorecard_incremental cur
+    WHERE nxt.report_month = v_next_month
+      AND cur.report_month = v_month_start
+      AND nxt.customer_id  = cur.customer_id;
+
+    RAISE NOTICE 'Incremental refresh selesai untuk report_month=% | rows_inserted=%', v_month_start, v_rows_inserted;
 END;
 $$;

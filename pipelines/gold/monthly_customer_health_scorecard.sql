@@ -9,19 +9,33 @@ CREATE SCHEMA IF NOT EXISTS gold;
 DROP MATERIALIZED VIEW IF EXISTS gold.monthly_customer_health_scorecard;
 
 CREATE MATERIALIZED VIEW gold.monthly_customer_health_scorecard AS
-WITH monthly_balances AS (
-    -- 1. Agregasi saldo & kredit per nasabah per bulan dari silver.account_snapshots
-    SELECT
+WITH month_end_account_snapshots AS (
+    -- 1a. Ambil HANYA snapshot terakhir yang valid per rekening per bulan (point-in-time balance)
+    SELECT DISTINCT ON (s.account_id, DATE_TRUNC('month', s.snapshot_date)::DATE)
+        s.account_id,
         s.customer_id,
         DATE_TRUNC('month', s.snapshot_date)::DATE                              AS report_month,
+        s.snapshot_date,
+        s.account_type,
+        s.balance,
+        s.credit_limit,
+        s.dq_ojk_compliant
+    FROM silver.account_snapshots s
+    ORDER BY s.account_id, DATE_TRUNC('month', s.snapshot_date)::DATE, s.snapshot_date DESC
+),
+monthly_balances AS (
+    -- 1b. Agregasi saldo akhir bulan & kredit per nasabah per bulan
+    SELECT
+        s.customer_id,
+        s.report_month,
         MAX(s.snapshot_date)                                                    AS month_end_date,
         COUNT(DISTINCT s.account_id)                                            AS total_accounts,
         SUM(s.balance)                                                          AS total_balance,
         SUM(s.balance) FILTER (WHERE s.account_type = 'CREDIT_CARD')            AS cc_balance,
         SUM(s.credit_limit) FILTER (WHERE s.account_type = 'CREDIT_CARD')       AS cc_credit_limit,
         BOOL_AND(s.dq_ojk_compliant)                                            AS is_ojk_compliant
-    FROM silver.account_snapshots s
-    GROUP BY s.customer_id, DATE_TRUNC('month', s.snapshot_date)::DATE
+    FROM month_end_account_snapshots s
+    GROUP BY s.customer_id, s.report_month
 ),
 balances_with_mom AS (
     -- 2. Hitung perubahan saldo Month-over-Month (MoM) menggunakan LAG()
@@ -87,16 +101,6 @@ monthly_txns AS (
       ON t.account_id = ao.account_id
     WHERE t.is_completed = TRUE
     GROUP BY ao.customer_id, DATE_TRUNC('month', t.txn_date)::DATE
-),
-latest_credit_score AS (
-    -- 4. Ambil probability_of_default terbaru per nasabah dari silver.credit_scores
-    SELECT DISTINCT ON (customer_id)
-        customer_id,
-        credit_score,
-        probability_of_default,
-        score_date                                                              AS latest_score_date
-    FROM silver.credit_scores
-    ORDER BY customer_id, score_date DESC, score_id DESC
 )
 SELECT
     b.customer_id,
@@ -136,8 +140,17 @@ LEFT JOIN silver.customers c
 LEFT JOIN monthly_txns t
   ON b.customer_id = t.customer_id
  AND b.report_month = t.report_month
-LEFT JOIN latest_credit_score cs
-  ON b.customer_id = cs.customer_id;
+LEFT JOIN LATERAL (
+    -- 4. Ambil credit score terbaru yang berlaku PADA/SEBELUM akhir bulan laporan (nol future leakage)
+    SELECT
+        cs_in.credit_score,
+        cs_in.probability_of_default
+    FROM silver.credit_scores cs_in
+    WHERE cs_in.customer_id = b.customer_id
+      AND cs_in.score_date < (b.report_month + INTERVAL '1 month')::DATE
+    ORDER BY cs_in.score_date DESC, cs_in.score_id DESC
+    LIMIT 1
+) cs ON TRUE;
 
 -- Unique index wajib agar mendukung REFRESH MATERIALIZED VIEW CONCURRENTLY (tanpa lock pembaca BI)
 CREATE UNIQUE INDEX idx_gold_scorecard_pk

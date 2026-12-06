@@ -121,7 +121,7 @@ alerts_anomalous_amount AS (
             'prior_30d_txn_count', prior_30d_txn_count
         )                                                                       AS details_json
     FROM rolling_30d
-    WHERE prior_30d_txn_count >= 5
+    WHERE prior_30d_txn_count >= 1
       AND avg_30d_amount > 0
       AND amount_abs > (3.0 * avg_30d_amount)
 )

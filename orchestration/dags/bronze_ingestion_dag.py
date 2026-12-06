@@ -7,22 +7,35 @@ Executes each Bronze PySpark script inside an isolated ephemeral Spark container
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from airflow import DAG
 from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.providers.standard.operators.python import PythonOperator
 
 from _spark_operator import (
     BRONZE_READY_ASSET,
     alert_engineer_after_max_retries,
     build_spark_docker_task,
+    resolve_business_date,
 )
+
+
+def publish_bronze_ready_asset(outlet_events: Any = None, **context: Any) -> dict[str, str]:
+    """Attach business snapshot_date & ready_at metadata to BRONZE_READY_ASSET."""
+    snap_date = resolve_business_date(**context)
+    ready_at = datetime.now(timezone.utc).isoformat()
+    meta = {"snapshot_date": snap_date, "ready_at": ready_at}
+    if outlet_events is not None:
+        outlet_events[BRONZE_READY_ASSET].extra = meta
+    return meta
 
 default_args = {
     "owner": "data-engineering",
     "depends_on_past": False,
     "email_on_failure": False,
-    "retries": 3,
+    "retries": 2,  # 1 percobaan awal + 2 retry = 3 total percobaan sebelum alert engineer
     "retry_delay": timedelta(minutes=5),
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(minutes=20),
@@ -66,8 +79,9 @@ with DAG(
         ),
     ]
 
-    end = EmptyOperator(
+    end = PythonOperator(
         task_id="end_bronze_ingestion",
+        python_callable=publish_bronze_ready_asset,
         outlets=[BRONZE_READY_ASSET],
     )
 

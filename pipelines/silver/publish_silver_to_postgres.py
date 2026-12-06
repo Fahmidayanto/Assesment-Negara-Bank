@@ -14,6 +14,7 @@ import argparse
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import List, Optional
 
@@ -151,19 +152,12 @@ def create_indexes_and_analyze(table_name: str) -> None:
         conn.close()
 
 
-def truncate_table(table_name: str) -> None:
-    """Clear table contents cleanly before idempotent full reload (preserves schema)."""
-    conn = pg_connect()
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(f"TRUNCATE TABLE silver.{table_name};")
-    finally:
-        conn.close()
-
-
 def publish_spark_table(table_name: str, silver_bucket: str) -> int:
-    """Read one Silver Parquet table from MinIO and publish to PostgreSQL via JDBC."""
+    """
+    Read one Silver Parquet table from MinIO and publish to PostgreSQL via
+    distributed JDBC into a per-run staging table, then atomically swap into
+    `silver.<table_name>` inside one transaction (readers never see empty/partial data).
+    """
     pg_host = require_env("POSTGRES_HOST")
     pg_port = os.getenv("POSTGRES_PORT", "5432")
     pg_db = require_env("POSTGRES_DB")
@@ -172,7 +166,17 @@ def publish_spark_table(table_name: str, silver_bucket: str) -> int:
     jdbc_url = f"jdbc:postgresql://{pg_host}:{pg_port}/{pg_db}?reWriteBatchedInserts=true"
 
     ensure_table(table_name)
-    truncate_table(table_name)
+    staging_table = f"silver._stg_{table_name}_{uuid.uuid4().hex[:8]}"
+
+    conn = pg_connect()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"CREATE UNLOGGED TABLE {staging_table} (LIKE silver.{table_name});"
+                )
+    finally:
+        conn.close()
 
     spark = build_spark_session(
         f"negarabank-publish-silver-{table_name}",
@@ -183,31 +187,60 @@ def publish_spark_table(table_name: str, silver_bucket: str) -> int:
         src_path = f"s3a://{silver_bucket}/{table_name}"
         df = spark.read.parquet(src_path)                                       # Baca MinIO Silver
 
-        # Tulis batch JDBC teroptimasi ke PostgreSQL (reWriteBatchedInserts=true)
+        # Tulis batch JDBC ke tabel staging (target tetap utuh jika job gagal di tengah)
         (
             df.coalesce(4)                                                      # ──┐ Batasi koneksi PG
-            .write.format("jdbc")                                               #   │ Bulk insert cepat
-            .mode("append")                                                     #   │ ke silver.<table_name>
+            .write.format("jdbc")                                               #   │ Bulk insert aman
+            .mode("append")                                                     #   │ ke tabel staging
             .option("url", jdbc_url)                                            #   │
-            .option("dbtable", f"silver.{table_name}")                          #   │
+            .option("dbtable", staging_table)                                   #   │
             .option("user", pg_user)                                            #   │
             .option("password", pg_pass)                                        #   │
             .option("driver", "org.postgresql.Driver")                          #   │
             .option("batchsize", "20000")                                       #   │
             .save()                                                             # ──┘
         )
+    except Exception:
+        conn = pg_connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
+        finally:
+            conn.close()
+        raise
     finally:
         spark.stop()
 
-    create_indexes_and_analyze(table_name)
-
     conn = pg_connect()
     try:
-        with conn.cursor() as cur:
-            cur.execute(f"SELECT COUNT(*) FROM silver.{table_name};")
-            return int(cur.fetchone()[0])
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT COUNT(*) FROM {staging_table};")
+                staged_count = int(cur.fetchone()[0])
+                if staged_count <= 0:
+                    raise RuntimeError(
+                        f"Atomic publish aborted: 0 rows staged for silver.{table_name}."
+                    )
+                cur.execute(f"TRUNCATE TABLE silver.{table_name};")
+                cur.execute(
+                    f"INSERT INTO silver.{table_name} SELECT * FROM {staging_table};"
+                )
+                cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
+    except Exception:
+        conn_clean = pg_connect()
+        try:
+            with conn_clean:
+                with conn_clean.cursor() as cur:
+                    cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
+        finally:
+            conn_clean.close()
+        raise
     finally:
         conn.close()
+
+    create_indexes_and_analyze(table_name)
+    return staged_count
 
 
 def populate_merchant_locations() -> int:
