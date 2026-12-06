@@ -34,22 +34,23 @@ Referensi detail: [`Docs/SOAL-1A-PIPELINE-AUDIT.md`](SOAL-1A-PIPELINE-AUDIT.md)
 
 ### 1b. Rewrite Production-Grade PySpark, DRY Utils & Atomic Staging Publish
 - **Kode Utama:** [`pipelines/silver/account_snapshots.py`](../pipelines/silver/account_snapshots.py) & [`pipelines/silver/publish_silver_to_postgres.py`](../pipelines/silver/publish_silver_to_postgres.py)
-  - Sinkronisasi ke PostgreSQL dilakukan melalui **distributed Spark JDBC ke tabel staging per-run (`UNLOGGED`)**, divalidasi, lalu diganti secara atomik dalam 1 transaksi (tanpa `collect()` ke memori driver dan tanpa pre-load `TRUNCATE` yang berisiko mengosongkan tabel saat gagal).
+  - Job snapshot memvalidasi dan menulis partisi ke MinIO. Task publikasi membaca partisi `snapshot_date` yang sama, menulis melalui Spark JDBC ke staging per run, dan mengganti baris tanggal tersebut secara atomik di PostgreSQL.
 - **Utilitas Terpusat (DRY):** [`pipelines/common/spark_utils.py`](../pipelines/common/spark_utils.py) dipakai seluruh 11 script Bronze, Silver, dan Gold (`require_env()`, `configure_logging()`, `build_spark_session()`, AQE, S3A MinIO, dynamic overwrite, dan optional OpenLineage).
 - **Unit & Integration Tests:** [`pipelines/silver/tests/test_account_snapshots.py`](../pipelines/silver/tests/test_account_snapshots.py)
-  - Hasil verifikasi live (`pytest -v`): **3/3 PASSED** (`test_completed_filter_and_ojk_compliance`, `test_dq_fails_on_duplicate_account`, `test_idempotent_partition_overwrite`).
+  - Tiga tes PySpark memeriksa filter transaksi, DQ rekening duplikat, dan overwrite partisi. Satu tes CLI memeriksa bahwa publikasi snapshot memerlukan tanggal eksplisit.
 
 ### 1c. Orkestrasi Airflow 3.4, Data-Aware Assets & SLA <= 30 Menit
 - **Kode DAG (4 DAG Terverifikasi):**
   - [`orchestration/dags/bronze_ingestion_dag.py`](../orchestration/dags/bronze_ingestion_dag.py): 7 tabel Bronze paralel, cron `00:30 WIB`, emit `BRONZE_READY_ASSET` (`s3://negarabank-bronze/ready`) dengan metadata `snapshot_date` & `ready_at`.
-  - [`orchestration/dags/silver_transformation_dag.py`](../orchestration/dags/silver_transformation_dag.py): dipicu `BRONZE_READY_ASSET`, membaca tanggal bisnis via `resolve_business_date` (aman untuk run Asset tanpa `ds`), menjalankan 7 tabel Silver -> `verify_silver_dq_gate` (cek nyata jumlah baris PostgreSQL) -> `TriggerDagRunOperator` dengan `trigger_run_id` deterministik ke ML Credit Scoring -> emit `SILVER_READY_ASSET`.
-  - [`orchestration/dags/credit_scoring_ml_dag.py`](../orchestration/dags/credit_scoring_ml_dag.py): consumer DAG `negarabank_databricks_credit_scoring_ml` yang memverifikasi partisi Silver dan mengukur latensi SLA nyata (`ready_at` -> intake `<= 1800 s`).
-  - [`orchestration/dags/gold_reporting_dag.py`](../orchestration/dags/gold_reporting_dag.py): dipicu `SILVER_READY_ASSET`, Hybrid Gold MinIO (`DockerOperator`) + PostgreSQL (`SQLExecuteQueryOperator`).
+  - [`orchestration/dags/silver_transformation_dag.py`](../orchestration/dags/silver_transformation_dag.py) membaca tanggal bisnis dari Asset Bronze. DAG memicu Credit Scoring setelah snapshot lolos DQ dan ditulis ke MinIO. Setelah semua job Silver selesai, DAG menerbitkan `SILVER_READY_ASSET`.
+  - [`orchestration/dags/credit_scoring_ml_dag.py`](../orchestration/dags/credit_scoring_ml_dag.py) memeriksa file partisi di MinIO dan mengukur latensi dari `ready_at` ke intake dengan target `<= 1800 s`.
+  - [`orchestration/dags/gold_reporting_dag.py`](../orchestration/dags/gold_reporting_dag.py) memakai tanggal dari `SILVER_READY_ASSET` untuk menjalankan Gold MinIO dan memublikasikan snapshot ke PostgreSQL. Refresh laporan SQL menunggu publikasi selesai.
   - [`orchestration/dags/_spark_operator.py`](../orchestration/dags/_spark_operator.py): `retries=2` (1 percobaan awal + 2 retry = 3 total percobaan sebelum `alert_engineer_after_max_retries` terpicu).
 - **Bukti Verifikasi Live:**
   - `airflow dags reserialize`: 4 DAG terdaftar, 0 import errors, 2 `Asset` aktif.
   - Live run `ingest_bronze_customers` via `DockerOperator` ke Spark Standalone Cluster (`app-20261206060144-0000`): `FINISHED`, 2 cores, 5.000 baris ke MinIO Bronze, `new_state=success`.
-  - Live run Silver DQ gate + ML consumer (`2026-02-28`): `records_available = 7954`, `sla_compliant = True`, exit code 0.
+  - Uji intake ML sebelum pemisahan publisher (`2026-02-28`) mencatat 7.954 baris di PostgreSQL. Bukti tersebut berasal dari jalur lama.
+  - Setelah pemisahan, intake ML diuji langsung terhadap partisi MinIO. Partisi yang tersedia diterima dan tanggal yang tidak tersedia gagal. Di PostgreSQL terisolasi, 7.954 baris dipublikasikan dua kali dengan hasil identik. Kegagalan insert yang disimulasikan memicu rollback, mempertahankan data sebelumnya dan tanggal lain, serta membersihkan staging.
 
 ---
 

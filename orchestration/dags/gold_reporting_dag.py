@@ -82,6 +82,12 @@ with DAG(
     # Path B: Selective Silver -> PostgreSQL + Gold Regulatory Mart (Q2d/e/f)
     publish_silver_tasks = [
         build_spark_docker_task(
+            "publish_silver_account_snapshots",
+            "pipelines/silver/publish_silver_to_postgres.py",
+            extra_args=f"--table account_snapshots --snapshot-date {biz_date}",
+            driver_mem="2g",
+        ),
+        build_spark_docker_task(
             "publish_silver_customers",
             "pipelines/silver/publish_silver_to_postgres.py",
             extra_args="--table customers",

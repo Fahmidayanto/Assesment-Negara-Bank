@@ -1,12 +1,3 @@
-"""
-Shared Cross-Layer PySpark Utilities (Bronze, Silver, and Gold).
-
-Centralizes environment validation (`require_env`), structured logging
-(`configure_logging`), and SparkSession construction (`build_spark_session`)
-with S3A MinIO, Adaptive Query Execution, dynamic partition overwrite, and
-optional OpenLineage column-level lineage (Soal 3i).
-"""
-
 from __future__ import annotations
 
 import logging

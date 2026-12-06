@@ -15,6 +15,8 @@ import os
 import sys
 import time
 import uuid
+from contextlib import closing
+from datetime import date
 from pathlib import Path
 from typing import List, Optional
 
@@ -33,7 +35,9 @@ from pipelines.common.spark_utils import (  # noqa: E402
 
 logger = configure_logging("negarabank.publish_silver_pg")
 
-VALID_TABLES = ("customers", "credit_scores", "transactions", "merchant_locations")
+VALID_TABLES = (
+    "account_snapshots", "customers", "credit_scores", "transactions", "merchant_locations"
+)
 
 DDL_STATEMENTS = {
     "customers": """
@@ -152,7 +156,9 @@ def create_indexes_and_analyze(table_name: str) -> None:
         conn.close()
 
 
-def publish_spark_table(table_name: str, silver_bucket: str) -> int:
+def publish_spark_table(
+    table_name: str, silver_bucket: str, snapshot_date: date | None = None
+) -> int:
     """
     Read one Silver Parquet table from MinIO and publish to PostgreSQL via
     distributed JDBC into a per-run staging table, then atomically swap into
@@ -165,81 +171,73 @@ def publish_spark_table(table_name: str, silver_bucket: str) -> int:
     pg_pass = require_env("POSTGRES_PASSWORD")
     jdbc_url = f"jdbc:postgresql://{pg_host}:{pg_port}/{pg_db}?reWriteBatchedInserts=true"
 
-    ensure_table(table_name)
+    if snapshot_date is None:
+        ensure_table(table_name)
     staging_table = f"silver._stg_{table_name}_{uuid.uuid4().hex[:8]}"
 
-    conn = pg_connect()
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"CREATE UNLOGGED TABLE {staging_table} (LIKE silver.{table_name});"
-                )
-    finally:
-        conn.close()
+    with closing(pg_connect()) as conn, conn, conn.cursor() as cur:
+        cur.execute(f"CREATE UNLOGGED TABLE {staging_table} (LIKE silver.{table_name});")
 
-    spark = build_spark_session(
-        f"negarabank-publish-silver-{table_name}",
-        dynamic_overwrite=False,
-        shuffle_partitions="4",
-    )
     try:
-        src_path = f"s3a://{silver_bucket}/{table_name}"
-        df = spark.read.parquet(src_path)                                       # Baca MinIO Silver
-
-        # Tulis batch JDBC ke tabel staging (target tetap utuh jika job gagal di tengah)
-        (
-            df.coalesce(4)                                                      # ──┐ Batasi koneksi PG
-            .write.format("jdbc")                                               #   │ Bulk insert aman
-            .mode("append")                                                     #   │ ke tabel staging
-            .option("url", jdbc_url)                                            #   │
-            .option("dbtable", staging_table)                                   #   │
-            .option("user", pg_user)                                            #   │
-            .option("password", pg_pass)                                        #   │
-            .option("driver", "org.postgresql.Driver")                          #   │
-            .option("batchsize", "20000")                                       #   │
-            .save()                                                             # ──┘
+        spark = build_spark_session(
+            f"negarabank-publish-silver-{table_name}",
+            dynamic_overwrite=False,
+            shuffle_partitions="4",
         )
-    except Exception:
-        conn = pg_connect()
+        src_path = f"s3a://{silver_bucket}/{table_name}"
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
-        finally:
-            conn.close()
-        raise
-    finally:
-        spark.stop()
-
-    conn = pg_connect()
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(f"SELECT COUNT(*) FROM {staging_table};")
-                staged_count = int(cur.fetchone()[0])
-                if staged_count <= 0:
-                    raise RuntimeError(
-                        f"Atomic publish aborted: 0 rows staged for silver.{table_name}."
-                    )
-                cur.execute(f"TRUNCATE TABLE silver.{table_name};")
-                cur.execute(
-                    f"INSERT INTO silver.{table_name} SELECT * FROM {staging_table};"
+            if snapshot_date is None:
+                df = spark.read.parquet(src_path)
+            else:
+                partition_path = f"{src_path}/snapshot_date={snapshot_date.isoformat()}"
+                df = spark.read.parquet(partition_path).withColumn(
+                    "snapshot_date", F.lit(snapshot_date)
                 )
-                cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
-    except Exception:
-        conn_clean = pg_connect()
-        try:
-            with conn_clean:
-                with conn_clean.cursor() as cur:
-                    cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
+            (
+                df.coalesce(4)
+                .write.format("jdbc")
+                .mode("append")
+                .option("url", jdbc_url)
+                .option("dbtable", staging_table)
+                .option("user", pg_user)
+                .option("password", pg_pass)
+                .option("driver", "org.postgresql.Driver")
+                .option("batchsize", "20000")
+                .save()
+            )
         finally:
-            conn_clean.close()
-        raise
-    finally:
-        conn.close()
+            spark.stop()
 
-    create_indexes_and_analyze(table_name)
+        with closing(pg_connect()) as conn, conn, conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM {staging_table};")
+            staged_count = int(cur.fetchone()[0])
+            if staged_count == 0:
+                raise RuntimeError(f"Atomic publish aborted: 0 rows staged for silver.{table_name}.")
+            if snapshot_date is None:
+                cur.execute(f"TRUNCATE TABLE silver.{table_name};")
+            else:
+                # Serialize concurrent publications of the same snapshot date.
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock("
+                    "hashtext('silver.account_snapshots'), %s - DATE '2000-01-01');",
+                    (snapshot_date,),
+                )
+                cur.execute(
+                    "DELETE FROM silver.account_snapshots WHERE snapshot_date = %s;",
+                    (snapshot_date,),
+                )
+            cur.execute(f"INSERT INTO silver.{table_name} SELECT * FROM {staging_table};")
+            cur.execute(f"DROP TABLE {staging_table};")
+    except Exception:
+        try:
+            with closing(pg_connect()) as conn, conn, conn.cursor() as cur:
+                cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
+        except psycopg2.Error:
+            logger.exception("Failed to drop staging table %s", staging_table)
+        raise
+
+    if snapshot_date is None:
+        create_indexes_and_analyze(table_name)
     return staged_count
 
 
@@ -307,7 +305,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         choices=VALID_TABLES,
         help="Single Silver table to publish.",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--snapshot-date",
+        type=date.fromisoformat,
+        help="Date to publish (YYYY-MM-DD, required for account_snapshots).",
+    )
+    args = parser.parse_args(argv)
+    if (args.table == "account_snapshots") != (args.snapshot_date is not None):
+        parser.error("--snapshot-date is required for account_snapshots and only allowed for it")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -320,12 +326,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.table == "merchant_locations":
         count = populate_merchant_locations()
     else:
-        count = publish_spark_table(args.table, silver_bucket)
+        count = publish_spark_table(args.table, silver_bucket, args.snapshot_date)
 
     elapsed = max(time.perf_counter() - start_ts, 0.001)
     logger.info(
-        "SUCCESS table=silver.%s | records=%d | duration=%.2fs | rate=%.1f rec/s",
+        "SUCCESS table=silver.%s | snapshot_date=%s | records=%d | duration=%.2fs | rate=%.1f rec/s",
         args.table,
+        args.snapshot_date,
         count,
         elapsed,
         count / elapsed,

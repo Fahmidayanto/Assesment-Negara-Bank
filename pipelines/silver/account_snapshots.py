@@ -1,18 +1,3 @@
-"""
-Soal 1b — Production-Grade Daily Account Snapshot ELT (Bronze -> Silver).
-
-Features:
-- Incremental loading by `--snapshot-date` (partition pruning on Bronze `txn_day`)
-- Optional partitioned JDBC source mode (`--source-mode jdbc`) demonstrating safe
-  predicate pushdown, `numPartitions`, `fetchsize`, and env-based secret handling
-- Explicit status filtering (`COMPLETED` only) + credit/debit split
-- Mandatory Data Quality assertions (row count sanity, uniqueness, balance
-  reconciliation, OJK KYC compliance flagging)
-- Idempotent partitioned Parquet write (`s3a://<bucket>/account_snapshots/snapshot_date=...`)
-- Atomic idempotent downstream sync to PostgreSQL `silver.account_snapshots`
-- OpenLineage hook ready for column-level lineage (Soal 3i)
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -24,7 +9,6 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import psycopg2
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DecimalType
@@ -81,6 +65,11 @@ def read_bronze_from_s3(
     return accounts_df, txns_df, customers_df
 
 
+# ==============================================================================
+# [OPSIONAL] Reader Alternatif via JDBC (--source-mode jdbc)
+# Tidak jalan di mode default (`bronze_s3`). Disertakan untuk membuktikan
+# perbaikan bug JDBC legacy Soal 1b (env secrets, fetchsize, predicate pushdown).
+# ==============================================================================
 def read_bronze_from_jdbc(
     spark: SparkSession,
     snapshot_dt: date,
@@ -131,7 +120,7 @@ def read_bronze_from_jdbc(
         .load()                                                                 # ──┘
     )
     return accounts_df, txns_df, customers_df
-
+# ==============================================================================
 
 def build_daily_account_snapshot(
     accounts_df: DataFrame,
@@ -321,111 +310,6 @@ def write_silver_to_minio(snapshot_df: DataFrame, silver_bucket: str) -> str:
     return target_path
 
 
-def sync_partition_to_postgres(snapshot_df: DataFrame, snapshot_dt: date) -> int:
-    """
-    Atomically replace one `snapshot_date` partition in PostgreSQL `silver.account_snapshots`
-    via distributed Spark JDBC into a per-run staging table (zero driver `collect()`).
-    """
-    pg_host = require_env("POSTGRES_HOST")
-    pg_port = os.getenv("POSTGRES_PORT", "5432")
-    pg_db = require_env("POSTGRES_DB")
-    pg_user = require_env("POSTGRES_USER")
-    pg_pass = require_env("POSTGRES_PASSWORD")
-    jdbc_url = f"jdbc:postgresql://{pg_host}:{pg_port}/{pg_db}?reWriteBatchedInserts=true"
-    staging_table = f"silver._stg_account_snapshots_{uuid.uuid4().hex[:8]}"
-
-    cols = [
-        "snapshot_date",
-        "account_id",
-        "customer_id",
-        "account_type",
-        "status",
-        "balance",
-        "credit_limit",
-        "daily_txn_count",
-        "daily_txn_amount",
-        "daily_credit_amount",
-        "daily_debit_amount",
-        "kyc_status",
-        "dq_ojk_compliant",
-        "_run_id",
-        "_processed_at",
-    ]
-    col_list = ", ".join(cols)
-
-    conn = psycopg2.connect(
-        host=pg_host,
-        port=int(pg_port),
-        dbname=pg_db,
-        user=pg_user,
-        password=pg_pass,
-    )
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"CREATE UNLOGGED TABLE {staging_table} (LIKE silver.account_snapshots);"
-                )
-    finally:
-        conn.close()
-
-    try:
-        # Tulis terdistribusi via Spark JDBC ke tabel staging (tanpa collect() ke driver)
-        (
-            snapshot_df.select(*cols)                                           # ──┐ Pilih kolom persis
-            .coalesce(4)                                                        #   │ Batasi koneksi PG
-            .write.format("jdbc")                                               #   │ Distributed JDBC
-            .mode("append")                                                     #   │ ke tabel staging
-            .option("url", jdbc_url)                                            #   │
-            .option("dbtable", staging_table)                                   #   │
-            .option("user", pg_user)                                            #   │
-            .option("password", pg_pass)                                        #   │
-            .option("driver", "org.postgresql.Driver")                          #   │
-            .option("batchsize", "10000")                                       #   │
-            .save()                                                             # ──┘
-        )
-
-        conn = psycopg2.connect(
-            host=pg_host,
-            port=int(pg_port),
-            dbname=pg_db,
-            user=pg_user,
-            password=pg_pass,
-        )
-        try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute(f"SELECT COUNT(*) FROM {staging_table};")
-                    staged_count = int(cur.fetchone()[0])
-                    cur.execute(
-                        "DELETE FROM silver.account_snapshots WHERE snapshot_date = %s",
-                        (snapshot_dt,),
-                    )
-                    cur.execute(
-                        f"INSERT INTO silver.account_snapshots ({col_list}) "
-                        f"SELECT {col_list} FROM {staging_table};"
-                    )
-                    cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
-            return staged_count
-        finally:
-            conn.close()
-    except Exception:
-        conn_clean = psycopg2.connect(
-            host=pg_host,
-            port=int(pg_port),
-            dbname=pg_db,
-            user=pg_user,
-            password=pg_pass,
-        )
-        try:
-            with conn_clean:
-                with conn_clean.cursor() as cur:
-                    cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
-        finally:
-            conn_clean.close()
-        raise
-
-
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
@@ -442,16 +326,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="bronze_s3",
         help="Source reader mode (default: bronze_s3).",
     )
-    parser.add_argument(
-        "--skip-postgres-sync",
-        action="store_true",
-        help="Write only to MinIO Silver Parquet without syncing to PostgreSQL.",
-    )
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    """Orchestrate incremental extract, transform, DQ gate, S3 Silver write, and PG sync."""
+    """Build, validate, and write the daily snapshot partition to MinIO Silver."""
     args = parse_args(argv)
     snapshot_dt = parse_snapshot_date(args.snapshot_date)
     run_id = f"snap-{snapshot_dt.isoformat()}-{uuid.uuid4().hex[:8]}"
@@ -488,20 +367,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         s3_path = write_silver_to_minio(snapshot_df, silver_bucket)
 
-        pg_rows = 0
-        if not args.skip_postgres_sync:
-            pg_rows = sync_partition_to_postgres(snapshot_df, snapshot_dt)
-
         elapsed = max(time.perf_counter() - start_ts, 0.001)
         logger.info(
             "SUCCESS run_id=%s | snapshot_date=%s | records=%d | daily_txns=%d | "
-            "ojk_flagged=%d | pg_synced=%d | duration=%.2fs | s3_path=%s",
+            "ojk_flagged=%d | duration=%.2fs | s3_path=%s",
             run_id,
             snapshot_dt.isoformat(),
             dq_metrics["records_processed"],
             dq_metrics["total_daily_txns"],
             dq_metrics["ojk_flagged_accounts"],
-            pg_rows,
             elapsed,
             s3_path,
         )

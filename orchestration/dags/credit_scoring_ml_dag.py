@@ -1,8 +1,8 @@
 """
 Soal 1c — Downstream ML Credit Scoring Consumer DAG (`negarabank_databricks_credit_scoring_ml`).
 
-Triggered event-driven by `negarabank_silver_transformation` immediately after
-`verify_silver_dq_gate` confirms Silver readiness. Measures end-to-end SLA latency
+Triggered by `negarabank_silver_transformation` after the validated snapshot is
+written to MinIO. Measures SLA latency
 from `ready_at` to ML intake and asserts compliance with the <= 30 minutes (1800 s) SLA.
 """
 
@@ -10,10 +10,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import logging
+import os
 from typing import Any
+from urllib.parse import urlsplit
 
+import boto3
+from botocore.config import Config
 from airflow import DAG
-from airflow.providers.postgres.hooks.postgres import PostgresHook
 from airflow.providers.standard.operators.python import PythonOperator
 
 from _spark_operator import alert_engineer_after_max_retries, resolve_business_date
@@ -28,22 +31,27 @@ def consume_silver_snapshot_for_ml(**context: Any) -> dict[str, Any]:
     dag_run = context.get("dag_run")
     conf = (getattr(dag_run, "conf", None) or {}) if dag_run else {}
     snap_date = str(conf.get("snapshot_date") or resolve_business_date(**context))
+    silver_bucket = os.getenv("S3_BUCKET_SILVER", "negarabank-silver")
     silver_path = str(
         conf.get("silver_path")
-        or f"s3://negarabank-silver/account_snapshots/snapshot_date={snap_date}"
+        or f"s3://{silver_bucket}/account_snapshots/snapshot_date={snap_date}"
     )
     ready_at_raw = conf.get("ready_at")
 
-    hook = PostgresHook(postgres_conn_id="negarabank_postgres")
-    row = hook.get_first(
-        "SELECT COUNT(*) FROM silver.account_snapshots WHERE snapshot_date = %s::DATE;",
-        parameters=(snap_date,),
+    partition = urlsplit(silver_path)
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=os.getenv("MINIO_ENDPOINT"),
+        region_name=os.getenv("AWS_REGION"),
+        config=Config(s3={"addressing_style": "path"}),
     )
-    row_count = int(row[0]) if row else 0
-    if row_count <= 0:
-        raise ValueError(
-            f"ML Credit Scoring intake FAILED: 0 rows found for snapshot_date={snap_date}"
-        )
+    objects = s3.list_objects_v2(
+        Bucket=partition.netloc,
+        Prefix=f"{partition.path.strip('/')}/part-",
+        MaxKeys=1,
+    )
+    if not objects.get("Contents"):
+        raise ValueError(f"ML Credit Scoring intake FAILED: no snapshot files at {silver_path}")
 
     consumed_at = datetime.now(timezone.utc)
     latency_sec = 0.0
@@ -60,7 +68,6 @@ def consume_silver_snapshot_for_ml(**context: Any) -> dict[str, Any]:
     result = {
         "snapshot_date": snap_date,
         "silver_path": silver_path,
-        "records_available": row_count,
         "sla_latency_seconds": latency_sec,
         "sla_compliant": latency_sec <= SLA_MAX_SECONDS,
     }

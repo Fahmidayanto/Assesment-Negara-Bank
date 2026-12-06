@@ -22,11 +22,11 @@ derby.log
 .DS_Store
 Thumbs.db
 
-# Internal working notes, original prompt PDFs, and raw dataset archives
-Docs/celah.md
-Docs/AUDIT-KESIAPAN-PRODUKSI.md
-Docs/RINGKASAN-ASESMEN-DE-LEVEL-2.md
-Docs/DE-Level-2-Technical-Test.pdf
-Docs/Insignia-DE-Level-2-Bahasa-Indonesia.pdf
+# Docs: hanya track submission report (.md & .pdf)
+Docs/*
+!Docs/SUBMISSION-REPORT-DE-LEVEL-2.md
+!Docs/SUBMISSION-REPORT-DE-LEVEL-2.pdf
+
+# Raw dataset archives
 Source/negarabank.zip
 Source/negarabank/

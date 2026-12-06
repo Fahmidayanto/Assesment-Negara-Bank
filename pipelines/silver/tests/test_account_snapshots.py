@@ -35,6 +35,7 @@ from account_snapshots import (  # noqa: E402
     build_daily_account_snapshot,
     run_data_quality_assertions,
 )
+from publish_silver_to_postgres import parse_args as parse_publish_args  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -172,3 +173,12 @@ def test_idempotent_partition_overwrite(spark: SparkSession, tmp_path: Path) -> 
         for r in result_df.filter(result_df.snapshot_date == date(2026, 1, 31)).collect()
     }
     assert day2_runs == {"run-d2-b"}
+
+
+def test_snapshot_publish_requires_an_explicit_partition() -> None:
+    args = parse_publish_args(["--table", "account_snapshots", "--snapshot-date", "2026-01-31"])
+    assert args.snapshot_date == date(2026, 1, 31)
+
+    with pytest.raises(SystemExit) as exc:
+        parse_publish_args(["--table", "account_snapshots"])
+    assert exc.value.code == 2
