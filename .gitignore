@@ -22,10 +22,15 @@ derby.log
 .DS_Store
 Thumbs.db
 
-# Docs: hanya track submission report (.md & .pdf)
+# Docs: hanya track submission report & dokumen referensi yang ditautkan
 Docs/*
 !Docs/SUBMISSION-REPORT-DE-LEVEL-2.md
 !Docs/SUBMISSION-REPORT-DE-LEVEL-2.pdf
+!Docs/SOAL-1A-PIPELINE-AUDIT.md
+!Docs/SOAL-2F-OPTIMIZATION-STRATEGY.md
+!Docs/ARSITEKTUR-END-TO-END.md
+!Docs/arch-prod.md
+!Docs/lokal-diagram.md
 
 # Raw dataset archives
 Source/negarabank.zip
