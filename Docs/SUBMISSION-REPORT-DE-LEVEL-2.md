@@ -10,7 +10,7 @@
 
 Solusi ini merancang dan mengimplementasikan platform data end-to-end untuk **NegaraBank** (4.2 juta nasabah, 8 juta rekening, > 60 juta transaksi, 50.000 clickstream events/detik, mandat audit OJK 6 bulan, batas anggaran USD 50.000/bulan):
 
-1. **Soal 1 (Pipeline Optimization & Orchestration):** Mengidentifikasi **8 masalah kritis** pada kode legacy, menulis ulang pipeline PySpark Silver yang incremental, idempotent, atomic staging publish (tanpa `collect()` ke driver), tervalidasi DQ & OJK (`pytest` 3/3 PASSED), serta mengorkestrasinya dengan **Airflow 3.4 Data-Aware `Asset`**, `retries=2` (alert tepat pada kegagalan ke-3), dan consumer DAG ML Credit Scoring (SLA <= 30 menit).
+1. **Soal 1 (Pipeline Optimization & Orchestration):** Mengidentifikasi **8 masalah kritis** pada kode legacy, menulis ulang pipeline PySpark Silver yang incremental, idempotent, atomic staging publish (tanpa `collect()` ke driver), tervalidasi DQ & OJK (`pytest` 4/4 PASSED), serta mengorkestrasinya dengan **Airflow 3.4 Data-Aware `Asset`**, `retries=2` (alert tepat pada kegagalan ke-3), dan consumer DAG ML Credit Scoring (SLA <= 30 menit).
 2. **Soal 2 (Advanced SQL & Regulatory Mart):** Membangun `gold.monthly_customer_health_scorecard` (point-in-time balance akhir bulan & credit score per periode, `12.000` baris, **0 diff rows** parity dengan incremental), `gold.fraud_detection_alerts` (`85.243` alerts pada dataset demo lokal), dan prosedur incremental refresh atomik (benchmark lokal `10.6x` lebih cepat untuk 1 bulan vs full rebuild).
 3. **Soal 3 (Platform Architecture AWS):** Merancang platform AWS Lakehouse (`ap-southeast-3`) dengan estimasi biaya **USD 39.000/bulan** (buffer 22% di bawah batas USD 50.000/bulan), pipeline real-time Kafka 50.000 evt/s + Hot/Warm/Cold tiering, dan column-level lineage (OpenLineage + Unity Catalog + DataHub).
 
@@ -75,7 +75,10 @@ Referensi detail: [`Docs/SOAL-1A-PIPELINE-AUDIT.md`](SOAL-1A-PIPELINE-AUDIT.md)
 ### 2f. Strategi Optimasi Materialisasi & Incremental Refresh
 - **Dokumen Analisis:** [`Docs/SOAL-2F-OPTIMIZATION-STRATEGY.md`](SOAL-2F-OPTIMIZATION-STRATEGY.md)
 - **DDL & Procedure:** [`pipelines/gold/incremental_refresh_strategy.sql`](../pipelines/gold/incremental_refresh_strategy.sql)
-- **Keputusan:** Memilih **dbt Incremental Models** (di produksi Databricks SQL / Delta Lake) dibanding Snowflake Dynamic Tables (vendor lock-in) dan PostgreSQL Materialized Views (full rebuild 30-45 menit).
+- **Keputusan & Trade-off:** Memilih **dbt Incremental Models** (di produksi Databricks SQL / Delta Lake `MERGE`) dibanding Snowflake Dynamic Tables dan PostgreSQL Materialized Views.
+  - **Biaya & Latency:** Hanya memproses 1 bulan aktif + 1 bulan lookback (bukan full rebuild 8M rekening x 60M+ transaksi tiap malam yang memakan 45 menit), sehingga biaya compute turun drastis tanpa compute always-on.
+  - **Vendor Lock-in:** dbt SQL + Delta Lake tetap portabel lintas engine (Databricks, Spark, PostgreSQL), sedangkan Snowflake Dynamic Tables mengikat ke satu vendor dan memaksa duplikasi storage di luar Databricks ML.
+  - **Late-Arriving Data & Audit:** Strategi `DELETE` + `INSERT` (atau `MERGE` by `unique_key = (customer_id, report_month)`) + sinkronisasi MoM bulan berikutnya memastikan koreksi transaksi telat tetap konsisten dan reproducible untuk audit OJK.
 - **Atomisitas & Benchmark Demo Lokal:**
   - Prosedur `gold.refresh_customer_health_incremental` melakukan `DELETE` + `INSERT` bulan target + sinkronisasi MoM bulan berikutnya dalam **1 transaksi atomik** (penghapusan nasabah di sumber tercermin bersih, `remaining_rows_after_delete = 0`).
   - Benchmark lokal (dataset demo `23.862` snapshot, `12.000` baris scorecard): Full Rebuild `10.428.65 ms` vs Incremental 1 bulan `979.83 ms` (**10.6x lebih cepat**, 0 diff rows parity).
@@ -88,12 +91,29 @@ Referensi detail & flow diagram: [`Docs/ARSITEKTUR-END-TO-END.md`](ARSITEKTUR-EN
 
 ### 3g. Arsitektur Produksi AWS & Estimasi Biaya (<= USD 50.000/bulan)
 
+![NegaraBank Hybrid Medallion Architecture](../picture/NegaraBank%20Hybrid%20Medallion%20Architecture.png)
+
 ```text
 [Sources]                  [Ingestion]            [AWS S3 Landing -> Delta Lakehouse]     [Serving & Consumers]
-Oracle Core (Read Rep.) -> AWS DMS (CSV/Parquet) -> S3 Landing -> Databricks Bronze Delta -> Databricks SQL / RDS PG (OJK Mart)
-Mobile App (50K evt/s)  -> Amazon MSK (Kafka)    -> Structured Streaming -> Silver Delta  -> Databricks ML (Credit Scoring <= 30m)
-Zendesk / Braze / Ads   -> Airbyte on ECS        -> S3 Landing -> Gold Delta              -> BI Dashboard & DGQA Governance
+Oracle Core (Read Rep.) -> AWS DMS (CDC Parquet)-> S3 Landing -> Databricks Bronze Delta -> Databricks SQL / RDS PG (OJK Mart)
+Mobile App (50K evt/s)  -> Amazon MSK (Kafka)   -> Structured Streaming -> Silver Delta  -> Databricks ML (Credit Scoring <= 30m)
+Zendesk / Braze / Ads   -> Airbyte on ECS       -> S3 Landing -> Gold Delta              -> BI Dashboard & Regulator OJK
+                                                           |
+[Governance & Security Cross-Cutting]                      v
+Databricks Unity Catalog (RBAC, PII Masking NIK/Phone) + OpenLineage & DataHub (Catalog & Column Lineage) + AWS KMS / Secrets Manager
 ```
+
+#### Justifikasi Pemilihan Komponen vs Alternatif
+
+| Layer / Komponen | Dipilih | Alternatif | Alasan Pemilihan |
+| :--- | :--- | :--- | :--- |
+| **Batch CDC (Oracle)** | AWS DMS (Read Replica -> S3) | JDBC Spark langsung / Debezium self-hosted | Mengisolasi beban OLTP Oracle produksi, managed Multi-AZ, biaya rendah tanpa ops cluster Kafka Connect tambahan. |
+| **Streaming Broker** | Amazon MSK (Kafka) | Amazon Kinesis Data Streams | Sudah dipakai mobile app NegaraBank (50K evt/s), ekosistem Avro + Schema Registry matang, tanpa biaya shard throttling mendadak. |
+| **SaaS Ingestion** | Airbyte on ECS Fargate | Fivetran / custom Python | Konektor Zendesk, Braze, Google Ads siap pakai; biaya jauh lebih rendah dari Fivetran MAR pada skala 4.2M nasabah. |
+| **Lakehouse Storage** | Amazon S3 + Delta Lake | Snowflake internal storage / raw Parquet | ACID + time-travel OJK + Hot/Warm/Cold S3 lifecycle tanpa vendor lock-in dan tanpa duplikasi data untuk Databricks ML. |
+| **Compute Engine** | Databricks (Spot + Streaming) | AWS Glue / EMR self-managed | Tim ML Credit Scoring sudah di Databricks; unified batch + streaming + ML dengan autoscaling dan Photon. |
+| **Serving & Mart** | Databricks SQL + dbt Incremental / RDS PG | Snowflake / PostgreSQL MV full rebuild | Menghindari full rebuild 45 menit, portabel, dan cocok untuk query BI + laporan regulasi OJK. |
+| **Governance & Lineage** | Unity Catalog + DataHub + OpenLineage | AWS Lake Formation saja / Purview | Unity Catalog menutup RBAC & dynamic PII masking di Lakehouse; DataHub + OpenLineage menyatukan column-level lineage lintas Oracle, Spark, dbt, dan BI. |
 
 | Komponen AWS (`ap-southeast-3`) | Spesifikasi & Asumsi Sizing | Estimasi / Bulan |
 | :--- | :--- | ---: |
@@ -107,7 +127,7 @@ Zendesk / Braze / Ads   -> Airbyte on ECS        -> S3 Landing -> Gold Delta    
 | **TOTAL ESTIMASI** | **Buffer 22% (USD 11.000/bln) di bawah batas USD 50.000/bln** | **USD 39.000 / bulan** |
 
 ### 3h. Real-Time Clickstream (50.000 evt/s), Replay & Tiering Storage
-1. **Stream-Static Join & Replay:** Amazon MSK 48 partisi (key=`customer_id`, Avro + Schema Registry) -> Spark Structured Streaming micro-batch 30 detik (`withWatermark("event_timestamp", "10 minutes")`, checkpoint S3 untuk replay deterministik pasca outage) -> join dengan versi `silver.account_snapshots` terakhir yang sudah lolos DQ (di-refresh tiap siklus harian; bukti join batch lokal pada [`pipelines/gold/customer_engagement_metrics.py`](../pipelines/gold/customer_engagement_metrics.py)).
+1. **Throughput Sizing, Dedup & Stream-Static Join:** Peak `50.000 evt/s x ~1 KB = ~50 MB/s` (~1.3 TB/hari pada rata-rata 15K evt/s) masuk ke Amazon MSK 48 partisi (key=`customer_id`, Avro + Schema Registry) -> mendarat di `bronze.app_events_stream` lalu diproses Spark Structured Streaming micro-batch 30 detik (`withWatermark("event_timestamp", "10 minutes")`, `dropDuplicates(["event_id"])` untuk toleransi late-arriving & at-least-once Kafka, checkpoint S3 untuk exactly-once sink ke Delta Lake dan replay deterministik pasca outage) -> stream-static join dengan versi `silver.account_snapshots` terakhir yang sudah lolos DQ (di-refresh tiap siklus harian; bukti join batch lokal pada [`pipelines/gold/customer_engagement_metrics.py`](../pipelines/gold/customer_engagement_metrics.py)).
 2. **Tiering & Pemulihan Cold:**
    - **Hot (0-30 hari):** S3 Standard Delta Lake (compacted 128-256 MB, Liquid Clustering).
    - **Warm (31-365 hari):** S3 Intelligent-Tiering / Standard-IA (ZSTD).

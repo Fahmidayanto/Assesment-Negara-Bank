@@ -1,7 +1,7 @@
 -- =============================================================================
 -- Soal 2f — Incremental Refresh DDL & Procedure (PostgreSQL 16)
 -- Menggantikan full nightly refresh (45 menit) menjadi incremental per bulan
--- dengan CREATE TABLE IF NOT EXISTS + INSERT ... ON CONFLICT DO UPDATE (idempotent).
+-- dengan CREATE TABLE IF NOT EXISTS + DELETE/INSERT atomik per bulan & sinkronisasi MoM bulan berikutnya (idempotent).
 -- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS gold;

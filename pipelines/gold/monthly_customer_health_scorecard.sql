@@ -37,38 +37,53 @@ monthly_balances AS (
     FROM month_end_account_snapshots s
     GROUP BY s.customer_id, s.report_month
 ),
-balances_with_mom AS (
-    -- 2. Hitung perubahan saldo Month-over-Month (MoM) menggunakan LAG()
+balances_lagged AS (
+    -- 2a. Ambil saldo & bulan sebelumnya via LAG() untuk cek kontinuitas bulan kalender
     SELECT
         mb.*,
+        LAG(mb.report_month) OVER (
+            PARTITION BY mb.customer_id
+            ORDER BY mb.report_month
+        )                                                                       AS lag_report_month,
         LAG(mb.total_balance) OVER (
             PARTITION BY mb.customer_id
             ORDER BY mb.report_month
-        )                                                                       AS prev_month_balance,
-        mb.total_balance - LAG(mb.total_balance) OVER (
-            PARTITION BY mb.customer_id
-            ORDER BY mb.report_month
-        )                                                                       AS mom_balance_change,
+        )                                                                       AS lag_total_balance
+    FROM monthly_balances mb
+),
+balances_with_mom AS (
+    -- 2b. Hitung perubahan saldo Month-over-Month (MoM) hanya jika bulan sebelumnya tepat berurutan (1 bulan kalender)
+    SELECT
+        bl.customer_id,
+        bl.report_month,
+        bl.total_accounts,
+        bl.total_balance,
+        bl.cc_balance,
+        bl.cc_credit_limit,
+        bl.is_ojk_compliant,
+        CASE
+            WHEN bl.lag_report_month = (bl.report_month - INTERVAL '1 month')::DATE
+            THEN bl.lag_total_balance
+            ELSE NULL
+        END                                                                     AS prev_month_balance,
+        CASE
+            WHEN bl.lag_report_month = (bl.report_month - INTERVAL '1 month')::DATE
+            THEN bl.total_balance - bl.lag_total_balance
+            ELSE NULL
+        END                                                                     AS mom_balance_change,
+        CASE
+            WHEN bl.lag_report_month = (bl.report_month - INTERVAL '1 month')::DATE
+            THEN ROUND(
+                (bl.total_balance - bl.lag_total_balance) / NULLIF(bl.lag_total_balance, 0),
+                4
+            )
+            ELSE NULL
+        END                                                                     AS mom_balance_pct_change,
         ROUND(
-            (
-                mb.total_balance - LAG(mb.total_balance) OVER (
-                    PARTITION BY mb.customer_id
-                    ORDER BY mb.report_month
-                )
-            ) / NULLIF(
-                LAG(mb.total_balance) OVER (
-                    PARTITION BY mb.customer_id
-                    ORDER BY mb.report_month
-                ),
-                0
-            ),
-            4
-        )                                                                       AS mom_balance_pct_change,
-        ROUND(
-            COALESCE(mb.cc_balance, 0) / NULLIF(mb.cc_credit_limit, 0),
+            COALESCE(bl.cc_balance, 0) / NULLIF(bl.cc_credit_limit, 0),
             4
         )                                                                       AS credit_utilization_ratio
-    FROM monthly_balances mb
+    FROM balances_lagged bl
 ),
 account_owner AS (
     -- Mapping unik account_id -> customer_id dari snapshot terbaru

@@ -12,13 +12,13 @@
 
 | Soal | Sub-tugas | Deliverable | Status |
 | :--- | :--- | :--- | :--- |
-| **Soal 1a** | Audit minimal 6 masalah kode legacy | [`Docs/SUBMISSION-REPORT-DE-LEVEL-2.md`](Docs/SUBMISSION-REPORT-DE-LEVEL-2.md) (Bagian Soal 1a: 8 masalah + dampak + solusi) | Selesai |
-| **Soal 1b** | Rewrite PySpark Silver incremental, partisi, DQ, idempotent | [`pipelines/silver/account_snapshots.py`](pipelines/silver/account_snapshots.py), [`pipelines/common/spark_utils.py`](pipelines/common/spark_utils.py), [`pipelines/silver/tests/test_account_snapshots.py`](pipelines/silver/tests/test_account_snapshots.py) (`pytest` 3/3 PASSED) | Terverifikasi Live |
+| **Soal 1a** | Audit minimal 6 masalah kode legacy | [`Docs/SOAL-1A-PIPELINE-AUDIT.md`](Docs/SOAL-1A-PIPELINE-AUDIT.md) (8 masalah + dampak + solusi) | Selesai |
+| **Soal 1b** | Rewrite PySpark Silver incremental, partisi, DQ, idempotent | [`pipelines/silver/account_snapshots.py`](pipelines/silver/account_snapshots.py), [`pipelines/common/spark_utils.py`](pipelines/common/spark_utils.py), [`pipelines/silver/tests/test_account_snapshots.py`](pipelines/silver/tests/test_account_snapshots.py) (`pytest` 4/4 PASSED) | Terverifikasi Live |
 | **Soal 1c** | Orkestrasi SLA <= 30m, retry 3x, alert engineer, data-aware Assets | [`orchestration/dags/bronze_ingestion_dag.py`](orchestration/dags/bronze_ingestion_dag.py), [`orchestration/dags/silver_transformation_dag.py`](orchestration/dags/silver_transformation_dag.py), [`orchestration/dags/gold_reporting_dag.py`](orchestration/dags/gold_reporting_dag.py), [`orchestration/dags/_spark_operator.py`](orchestration/dags/_spark_operator.py) | Terverifikasi Live |
 | **Soal 2d** | Monthly Customer Health Scorecard (PostgreSQL) | [`pipelines/gold/monthly_customer_health_scorecard.sql`](pipelines/gold/monthly_customer_health_scorecard.sql) (`12.000` baris, `10.43 s`) | Terverifikasi Live |
 | **Soal 2e** | Fraud Detection Alerts (1h RANGE, 3+ kota, > 3x 30d) | [`pipelines/gold/fraud_detection_alerts.sql`](pipelines/gold/fraud_detection_alerts.sql) (`84.164` alerts, `28.42 s`) | Terverifikasi Live |
-| **Soal 2f** | Strategi Optimasi + Incremental Refresh DDL | [`pipelines/gold/incremental_refresh_strategy.sql`](pipelines/gold/incremental_refresh_strategy.sql) (`979.83 ms` = **10.6x lebih cepat**) + [`Docs/SUBMISSION-REPORT-DE-LEVEL-2.md`](Docs/SUBMISSION-REPORT-DE-LEVEL-2.md) | Terverifikasi Live |
-| **Soal 3g-i** | Arsitektur End-to-End <= USD 50K/bln, Kafka 50K/s, Lineage | [`Docs/SUBMISSION-REPORT-DE-LEVEL-2.md`](Docs/SUBMISSION-REPORT-DE-LEVEL-2.md) & [`Docs/SUBMISSION-REPORT-DE-LEVEL-2.pdf`](Docs/SUBMISSION-REPORT-DE-LEVEL-2.pdf) | Selesai |
+| **Soal 2f** | Strategi Optimasi + Incremental Refresh DDL | [`pipelines/gold/incremental_refresh_strategy.sql`](pipelines/gold/incremental_refresh_strategy.sql) (`979.83 ms` = **10.6x lebih cepat**) + [`Docs/SOAL-2F-OPTIMIZATION-STRATEGY.md`](Docs/SOAL-2F-OPTIMIZATION-STRATEGY.md) | Terverifikasi Live |
+| **Soal 3g-i** | Arsitektur End-to-End <= USD 50K/bln, Kafka 50K/s, Lineage | [`Docs/ARSITEKTUR-END-TO-END.md`](Docs/ARSITEKTUR-END-TO-END.md) + [`Docs/SUBMISSION-REPORT-DE-LEVEL-2.md`](Docs/SUBMISSION-REPORT-DE-LEVEL-2.md) | Selesai |
 
 ---
 
