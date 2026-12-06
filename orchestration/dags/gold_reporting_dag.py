@@ -113,6 +113,10 @@ with DAG(
 
     refresh_gold_postgres_tasks = [
         _postgres_gold_task(
+            "refresh_gold_dwh_star_schema",
+            f"CALL gold.refresh_dwh_star_schema('{biz_date}');",
+        ),
+        _postgres_gold_task(
             "refresh_gold_health_incremental",
             f"CALL gold.refresh_customer_health_incremental('{biz_date}');",
         ),

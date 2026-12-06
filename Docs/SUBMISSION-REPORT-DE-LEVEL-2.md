@@ -105,6 +105,22 @@ Referensi detail & diagram pendukung: [`Docs/ARSITEKTUR-END-TO-END.md`](ARSITEKT
 - **Pengurangan volume ke RDS:** Hanya memublikasikan month-end account snapshots, periode transaksi laporan + lookback fraud 30 hari, kolom nasabah terbatas, credit score as-of, dan merchant locations. Full daily snapshot `8 juta x 365 = 2,92 miliar baris/tahun`; month-end `8 juta x 12 = 96 juta baris/tahun` (**pengurangan 96,7%** record snapshot). Histori penuh tetap disimpan di Delta Lake.
 - **Keputusan bersyarat (Go/No-Go RDS):** RDS dipertahankan hanya bila benchmark dataset penuh (8 juta rekening, 60 juta+ transaksi), concurrency BI, waktu refresh, dan biaya memenuhi target. Jika gagal, Gold regulatory dipindah ke Delta + Databricks SQL setelah adaptasi SQL dan uji parity (tidak menjalankan dua implementasi aktif sekaligus).
 
+#### Desain Data Warehouse (Gold Star Schema, Kimball Fact & SCD Type 1/2)
+- **Implementasi Runnable:** [`pipelines/gold/dwh_star_schema.sql`](../pipelines/gold/dwh_star_schema.sql) (terintegrasi pada [`orchestration/dags/gold_reporting_dag.py`](../orchestration/dags/gold_reporting_dag.py) melalui prosedur idempotent `gold.refresh_dwh_star_schema`).
+- **Pemisahan Silver vs Gold DWH:** Layer `silver.*` berperan sebagai *conformed atomic entities* (bersih, dedup, PII-masked, natural keys), sedangkan layer `gold.*` menyajikan **Kimball Star Schema** (surrogate keys, conformed `dim_date`, SCD Type 2 untuk audit historis OJK, seluruh foreign key terindeks).
+
+| Tabel Gold | Peran Kimball / SCD | Grain & Strategi Update | Hasil Verifikasi Live |
+| :--- | :--- | :--- | :--- |
+| `gold.dim_date` | Conformed Date Dimension | `date_key` (`YYYYMMDD`), append idempotent (`ON CONFLICT DO NOTHING`) | `212` baris |
+| `gold.dim_customer` | **SCD Type 2** (`customer_sk`) | Track perubahan `city`, `province`, `kyc_status`, `segment`, `risk_score` via `MD5` hash (`effective_from`, `effective_to`, `is_current`) | `5.000` baris (transisi SCD2 terverifikasi) |
+| `gold.dim_account` | **SCD Type 2** (`account_sk`) | Track perubahan `account_type`, `status`, `credit_limit` via `MD5` hash | `7.954` baris |
+| `gold.dim_merchant` | **SCD Type 1** (`merchant_sk`) | Upsert langsung (`ON CONFLICT DO UPDATE`), scoped ke tanggal target saat incremental | `942.703` baris |
+| `gold.fact_account_snapshot_daily` | **Periodic Snapshot Fact** | Grain `(date_key, account_sk)`, `DELETE + INSERT` atomik per tanggal | `23.862` baris (100% parity Silver) |
+| `gold.fact_transactions` | **Transaction Fact** | Grain `(txn_id)`, `DELETE + INSERT` atomik per tanggal | `1.991.349` baris (100% parity Silver) |
+| `gold.fact_support_tickets` *(produksi)* | **Accumulating Snapshot Fact** | Grain `(ticket_id)`, melacak milestone `created_at -> resolved_at` di Lakehouse produksi | Desain arsitektur produksi |
+
+- **Bukti Verifikasi Live (PostgreSQL 16):** `0` unindexed FK, `0` orphan FK, incremental harian (`2026-02-28`) selesai dalam `5.96 s` dan idempotent pada 2x eksekusi berturut-turut, serta uji simulasi SCD Type 2 (`CUST0000001`: `AFFLUENT` ditutup `effective_to = 2026-02-28`, versi `HIGH_NET_WORTH` dibuka `effective_from = 2026-03-01`, `is_current = TRUE`).
+
 #### Justifikasi Pemilihan Teknologi & Trade-Off
 
 | Komponen | Alasan Pemilihan & Trade-Off |
