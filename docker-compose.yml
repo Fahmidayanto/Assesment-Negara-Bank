@@ -1,0 +1,455 @@
+# ==============================================================================
+# NegaraBank Data Platform — Local Runnable Stack (Docker Compose)
+# Pattern : Unidirectional Lakehouse Sandbox
+#           CSV -> MinIO S3 (Bronze -> Silver Parquet) -> PostgreSQL (Serving/Gold)
+# Services: minio (S3), minio-init (buckets), postgres (DWH), spark (PySpark 3.5)
+# ==============================================================================
+name: ${COMPOSE_PROJECT_NAME:-negarabank-data-platform}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-airflow-common: &airflow-common
+  image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:latest}
+  profiles:
+    - airflow
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:?AIRFLOW_DB_PASSWORD is required}@airflow-postgres:5432/${AIRFLOW_DB_NAME:-airflow}
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:?AIRFLOW_DB_PASSWORD is required}@airflow-postgres:5432/${AIRFLOW_DB_NAME:-airflow}
+    AIRFLOW__CELERY__BROKER_URL: redis://:${AIRFLOW_REDIS_PASSWORD:?AIRFLOW_REDIS_PASSWORD is required}@airflow-redis:6379/0
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?AIRFLOW_FERNET_KEY is required}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__AUTH_MANAGER: "airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager"
+    AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://airflow-webserver:8080/execution/"
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?AIRFLOW_JWT_SECRET is required}
+    AIRFLOW__API_AUTH__JWT_ISSUER: "negarabank-airflow"
+    AIRFLOW__CORE__PARALLELISM: "4"
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "2"
+    AIRFLOW__CELERY__WORKER_CONCURRENCY: "2"
+    AIRFLOW_CONN_NEGARABANK_POSTGRES: "postgresql://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-negarabank_dwh}"
+    MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+    AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+    AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+    AWS_REGION: ${AWS_REGION:-ap-southeast-3}
+    S3_BUCKET_BRONZE: ${S3_BUCKET_BRONZE:-negarabank-bronze}
+    S3_BUCKET_SILVER: ${S3_BUCKET_SILVER:-negarabank-silver}
+    S3_BUCKET_GOLD: ${S3_BUCKET_GOLD:-negarabank-gold}
+    POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+    POSTGRES_PORT: "5432"
+    POSTGRES_DB: ${POSTGRES_DB:-negarabank_dwh}
+    POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    HOST_PROJECT_DIR: ${HOST_PROJECT_DIR:?HOST_PROJECT_DIR is required}
+    HOST_SPARK_EXTRA_JARS_DIR: ${HOST_SPARK_EXTRA_JARS_DIR:?HOST_SPARK_EXTRA_JARS_DIR is required}
+    SPARK_MASTER_URL: ${SPARK_MASTER_URL:-spark://spark-master:7077}
+    SLACK_ALERT_WEBHOOK_URL: ${SLACK_ALERT_WEBHOOK_URL:-}
+  volumes:
+    - ./orchestration/dags:/opt/airflow/dags:ro
+    - negarabank_airflow_logs:/opt/airflow/logs
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on: &airflow-common-depends-on
+    airflow-postgres:
+      condition: service_healthy
+    airflow-redis:
+      condition: service_healthy
+  networks:
+    - negarabank_net
+  security_opt:
+    - no-new-privileges:true
+  restart: "no"
+  logging: *default-logging
+
+services:
+  # ----------------------------------------------------------------------------
+  # 1. Object Storage Layer — MinIO (AWS S3-Compatible Data Lake)
+  #    Buckets: negarabank-bronze, negarabank-silver
+  # ----------------------------------------------------------------------------
+  minio:
+    image: pgsty/silo:latest
+    container_name: insignia-minio
+    hostname: minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      MINIO_BROWSER: "on"
+      MINIO_PROMETHEUS_AUTH_TYPE: public
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - negarabank_minio_data:/data
+    networks:
+      - negarabank_net
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ----------------------------------------------------------------------------
+  # 2. One-Shot Idempotent Bucket Provisioning (Bronze & Silver S3 Buckets)
+  # ----------------------------------------------------------------------------
+  minio-init:
+    image: pgsty/silo:latest
+    container_name: insignia-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      S3_BUCKET_BRONZE: ${S3_BUCKET_BRONZE:-negarabank-bronze}
+      S3_BUCKET_SILVER: ${S3_BUCKET_SILVER:-negarabank-silver}
+      S3_BUCKET_GOLD: ${S3_BUCKET_GOLD:-negarabank-gold}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "local/$$S3_BUCKET_BRONZE"
+        mc mb --ignore-existing "local/$$S3_BUCKET_SILVER"
+        mc mb --ignore-existing "local/$$S3_BUCKET_GOLD"
+        mc ls local
+    networks:
+      - negarabank_net
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+  # ----------------------------------------------------------------------------
+  # 3. Serving Data Warehouse — PostgreSQL 16 (Schemas: bronze, silver, gold)
+  #    Executes & benchmarks Question 2 Regulatory SQL Views
+  # ----------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: insignia-postgres
+    hostname: postgres
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_parallel_workers_per_gather=2
+      - -c
+      - effective_cache_size=1GB
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-negarabank_dwh}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5435}:5432"
+    volumes:
+      - negarabank_postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres:/docker-entrypoint-initdb.d:ro
+      - ./Source/negarabank/negarabank_dataset:/data/source:ro
+    networks:
+      - negarabank_net
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # ----------------------------------------------------------------------------
+  # 4. Compute Engine — PySpark 3.5.3 Standalone Cluster (Master + Worker)
+  #    Non-root, S3A + PostgreSQL JDBC baked; Airflow submits via spark://spark-master:7077
+  # ----------------------------------------------------------------------------
+  spark-master:
+    build:
+      context: ./infra/spark
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: ${SPARK_BASE_IMAGE:-apache/spark:3.5.3-python3}
+        DOWNLOAD_AWS_JARS: ${DOWNLOAD_AWS_JARS:-true}
+    image: negarabank-spark:3.5.3-py311
+    container_name: insignia-spark-master
+    hostname: spark-master
+    restart: unless-stopped
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    depends_on:
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    environment: &spark-common-env
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_CONF_DIR: /opt/spark/conf
+      SPARK_MASTER_PORT: "7077"
+      SPARK_MASTER_WEBUI_PORT: "8080"
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      AWS_REGION: ${AWS_REGION:-ap-southeast-3}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      S3_BUCKET_BRONZE: ${S3_BUCKET_BRONZE:-negarabank-bronze}
+      S3_BUCKET_SILVER: ${S3_BUCKET_SILVER:-negarabank-silver}
+      S3_BUCKET_GOLD: ${S3_BUCKET_GOLD:-negarabank-gold}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-negarabank_dwh}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-1g}
+      SPARK_EXECUTOR_MEMORY: ${SPARK_EXECUTOR_MEMORY:-1g}
+      SPARK_SQL_SHUFFLE_PARTITIONS: ${SPARK_SQL_SHUFFLE_PARTITIONS:-8}
+      OPENLINEAGE_ENABLED: ${OPENLINEAGE_ENABLED:-false}
+      OPENLINEAGE_URL: ${OPENLINEAGE_URL:-http://marquez:5000}
+      OPENLINEAGE_NAMESPACE: ${OPENLINEAGE_NAMESPACE:-negarabank-local}
+    ports:
+      - "127.0.0.1:${SPARK_MASTER_PORT:-7077}:7077"
+      - "127.0.0.1:${SPARK_MASTER_WEBUI_PORT:-8083}:8080"
+    volumes: &spark-common-volumes
+      - ./:/opt/workspace
+      - ./Source/negarabank/negarabank_dataset:/opt/data/source:ro
+      - ./infra/spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ${SPARK_EXTRA_JARS_DIR:-./infra/spark/jars}:/opt/spark-extra-jars:ro
+    networks:
+      - negarabank_net
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/json/ | grep -q ALIVE"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+
+  spark-worker:
+    image: negarabank-spark:3.5.3-py311
+    container_name: insignia-spark-worker
+    hostname: spark-worker
+    restart: unless-stopped
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    environment:
+      <<: *spark-common-env
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
+      SPARK_WORKER_WEBUI_PORT: "8081"
+    ports:
+      - "127.0.0.1:${SPARK_WORKER_WEBUI_PORT:-8081}:8081"
+    volumes: *spark-common-volumes
+    networks:
+      - negarabank_net
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 3g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/json/ | grep -q spark-master"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+
+  # ----------------------------------------------------------------------------
+  # 5. Orchestration Layer — Apache Airflow 3.4 (CeleryExecutor, Optional Profile)
+  #    Matches local Learn Airflow pattern (0 MB download):
+  #    airflow-postgres, airflow-redis, airflow-init, airflow-webserver (api-server),
+  #    airflow-scheduler, airflow-worker, airflow-triggerer
+  #    Start on demand: docker compose --profile airflow up -d
+  # ----------------------------------------------------------------------------
+  airflow-postgres:
+    image: postgres:16-alpine
+    container_name: insignia-airflow-postgres
+    hostname: airflow-postgres
+    profiles:
+      - airflow
+    restart: "no"
+    environment:
+      POSTGRES_USER: ${AIRFLOW_DB_USER:-airflow}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?AIRFLOW_DB_PASSWORD is required}
+      POSTGRES_DB: ${AIRFLOW_DB_NAME:-airflow}
+    volumes:
+      - negarabank_airflow_pgdata:/var/lib/postgresql/data
+    networks:
+      - negarabank_net
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER:-airflow} -d ${AIRFLOW_DB_NAME:-airflow}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  airflow-redis:
+    image: redis:7.2-alpine
+    container_name: insignia-airflow-redis
+    hostname: airflow-redis
+    profiles:
+      - airflow
+    restart: "no"
+    command: redis-server --requirepass ${AIRFLOW_REDIS_PASSWORD:?AIRFLOW_REDIS_PASSWORD is required}
+    volumes:
+      - negarabank_airflow_redis:/data
+    networks:
+      - negarabank_net
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${AIRFLOW_REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: insignia-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /opt/airflow/dags /opt/airflow/logs /opt/airflow/plugins /opt/airflow/config
+        airflow db migrate
+        airflow users create \
+          --username "${AIRFLOW_ADMIN_USER:-admin}" \
+          --firstname "NegaraBank" \
+          --lastname "Admin" \
+          --role Admin \
+          --email "admin@negarabank.local" \
+          --password "${AIRFLOW_ADMIN_PASSWORD:?AIRFLOW_ADMIN_PASSWORD is required}" 2>/dev/null || true
+        echo "Airflow metadata DB migration and admin user initialized."
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?AIRFLOW_ADMIN_PASSWORD is required}
+    restart: on-failure
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: insignia-airflow-webserver
+    hostname: airflow-webserver
+    command: api-server
+    ports:
+      - "127.0.0.1:${AIRFLOW_UI_PORT:-8085}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: insignia-airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: insignia-airflow-dag-processor
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-worker:
+    <<: *airflow-common
+    container_name: insignia-airflow-worker
+    command: celery worker
+    volumes:
+      - ./orchestration/dags:/opt/airflow/dags:ro
+      - negarabank_airflow_logs:/opt/airflow/logs
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"
+    healthcheck:
+      test: ["CMD-SHELL", 'celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}" || exit 1']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-triggerer:
+    <<: *airflow-common
+    container_name: insignia-airflow-triggerer
+    command: triggerer
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  negarabank_minio_data:
+    name: negarabank_minio_data
+  negarabank_postgres_data:
+    name: negarabank_postgres_data
+  negarabank_airflow_pgdata:
+    name: negarabank_airflow_pgdata
+  negarabank_airflow_redis:
+    name: negarabank_airflow_redis
+  negarabank_airflow_logs:
+    name: negarabank_airflow_logs
+
+networks:
+  negarabank_net:
+    name: negarabank_net
+    driver: bridge

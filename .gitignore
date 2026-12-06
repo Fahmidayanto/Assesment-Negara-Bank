@@ -1,0 +1,31 @@
+# Secrets & local environment
+.env
+*.pem
+*.key
+
+# Python & Pytest
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Spark & Hadoop local artifacts
+spark-warehouse/
+metastore_db/
+derby.log
+*.crc
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Internal working notes, original prompt PDFs, and raw dataset archives
+Docs/celah.md
+Docs/RINGKASAN-ASESMEN-DE-LEVEL-2.md
+Docs/DE-Level-2-Technical-Test.pdf
+Docs/Insignia-DE-Level-2-Bahasa-Indonesia.pdf
+Source/negarabank.zip
+Source/negarabank/

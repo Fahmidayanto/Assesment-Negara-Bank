@@ -1,0 +1,149 @@
+-- =============================================================================
+-- Soal 2d — Gold Layer: Monthly Customer Health Scorecard (PostgreSQL 16)
+-- Source : STRICTLY silver.* (account_snapshots, transactions, credit_scores, customers)
+-- Output : gold.monthly_customer_health_scorecard (Materialized View + Unique Index)
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS gold;
+
+DROP MATERIALIZED VIEW IF EXISTS gold.monthly_customer_health_scorecard;
+
+CREATE MATERIALIZED VIEW gold.monthly_customer_health_scorecard AS
+WITH monthly_balances AS (
+    -- 1. Agregasi saldo & kredit per nasabah per bulan dari silver.account_snapshots
+    SELECT
+        s.customer_id,
+        DATE_TRUNC('month', s.snapshot_date)::DATE                              AS report_month,
+        MAX(s.snapshot_date)                                                    AS month_end_date,
+        COUNT(DISTINCT s.account_id)                                            AS total_accounts,
+        SUM(s.balance)                                                          AS total_balance,
+        SUM(s.balance) FILTER (WHERE s.account_type = 'CREDIT_CARD')            AS cc_balance,
+        SUM(s.credit_limit) FILTER (WHERE s.account_type = 'CREDIT_CARD')       AS cc_credit_limit,
+        BOOL_AND(s.dq_ojk_compliant)                                            AS is_ojk_compliant
+    FROM silver.account_snapshots s
+    GROUP BY s.customer_id, DATE_TRUNC('month', s.snapshot_date)::DATE
+),
+balances_with_mom AS (
+    -- 2. Hitung perubahan saldo Month-over-Month (MoM) menggunakan LAG()
+    SELECT
+        mb.*,
+        LAG(mb.total_balance) OVER (
+            PARTITION BY mb.customer_id
+            ORDER BY mb.report_month
+        )                                                                       AS prev_month_balance,
+        mb.total_balance - LAG(mb.total_balance) OVER (
+            PARTITION BY mb.customer_id
+            ORDER BY mb.report_month
+        )                                                                       AS mom_balance_change,
+        ROUND(
+            (
+                mb.total_balance - LAG(mb.total_balance) OVER (
+                    PARTITION BY mb.customer_id
+                    ORDER BY mb.report_month
+                )
+            ) / NULLIF(
+                LAG(mb.total_balance) OVER (
+                    PARTITION BY mb.customer_id
+                    ORDER BY mb.report_month
+                ),
+                0
+            ),
+            4
+        )                                                                       AS mom_balance_pct_change,
+        ROUND(
+            COALESCE(mb.cc_balance, 0) / NULLIF(mb.cc_credit_limit, 0),
+            4
+        )                                                                       AS credit_utilization_ratio
+    FROM monthly_balances mb
+),
+account_owner AS (
+    -- Mapping unik account_id -> customer_id dari snapshot terbaru
+    SELECT DISTINCT ON (account_id)
+        account_id,
+        customer_id
+    FROM silver.account_snapshots
+    ORDER BY account_id, snapshot_date DESC
+),
+monthly_txns AS (
+    -- 3. Conditional aggregation (PIVOT) jumlah transaksi per tipe & rata-rata nominal per channel
+    --    Memakai amount_abs karena DEBIT/TRANSFER_OUT/FEE tersimpan bertanda negatif
+    SELECT
+        ao.customer_id,
+        DATE_TRUNC('month', t.txn_date)::DATE                                   AS report_month,
+        COUNT(*)                                                                AS total_completed_txns,
+        COUNT(*) FILTER (WHERE t.txn_type = 'DEBIT')                            AS txn_cnt_debit,
+        COUNT(*) FILTER (WHERE t.txn_type = 'CREDIT')                           AS txn_cnt_credit,
+        COUNT(*) FILTER (WHERE t.txn_type = 'TRANSFER_IN')                      AS txn_cnt_transfer_in,
+        COUNT(*) FILTER (WHERE t.txn_type = 'TRANSFER_OUT')                     AS txn_cnt_transfer_out,
+        COUNT(*) FILTER (WHERE t.txn_type = 'PAYMENT')                          AS txn_cnt_payment,
+        COUNT(*) FILTER (WHERE t.txn_type = 'FEE')                              AS txn_cnt_fee,
+        ROUND(AVG(t.amount_abs) FILTER (WHERE t.channel = 'MOBILE_APP'), 2)     AS avg_amt_mobile_app,
+        ROUND(AVG(t.amount_abs) FILTER (WHERE t.channel = 'WEB'), 2)            AS avg_amt_web,
+        ROUND(AVG(t.amount_abs) FILTER (WHERE t.channel = 'QRIS'), 2)           AS avg_amt_qris,
+        ROUND(AVG(t.amount_abs) FILTER (WHERE t.channel = 'ATM_NETWORK'), 2)    AS avg_amt_atm_network,
+        ROUND(AVG(t.amount_abs) FILTER (WHERE t.channel = 'AUTO_DEBIT'), 2)     AS avg_amt_auto_debit
+    FROM silver.transactions t
+    JOIN account_owner ao
+      ON t.account_id = ao.account_id
+    WHERE t.is_completed = TRUE
+    GROUP BY ao.customer_id, DATE_TRUNC('month', t.txn_date)::DATE
+),
+latest_credit_score AS (
+    -- 4. Ambil probability_of_default terbaru per nasabah dari silver.credit_scores
+    SELECT DISTINCT ON (customer_id)
+        customer_id,
+        credit_score,
+        probability_of_default,
+        score_date                                                              AS latest_score_date
+    FROM silver.credit_scores
+    ORDER BY customer_id, score_date DESC, score_id DESC
+)
+SELECT
+    b.customer_id,
+    c.segment,
+    c.kyc_status,
+    b.report_month,
+    b.total_accounts,
+    b.total_balance,
+    b.prev_month_balance,
+    b.mom_balance_change,
+    b.mom_balance_pct_change,
+    COALESCE(t.total_completed_txns, 0)                                         AS total_completed_txns,
+    COALESCE(t.txn_cnt_debit, 0)                                                AS txn_cnt_debit,
+    COALESCE(t.txn_cnt_credit, 0)                                               AS txn_cnt_credit,
+    COALESCE(t.txn_cnt_transfer_in, 0)                                          AS txn_cnt_transfer_in,
+    COALESCE(t.txn_cnt_transfer_out, 0)                                         AS txn_cnt_transfer_out,
+    COALESCE(t.txn_cnt_payment, 0)                                              AS txn_cnt_payment,
+    COALESCE(t.txn_cnt_fee, 0)                                                  AS txn_cnt_fee,
+    t.avg_amt_mobile_app,
+    t.avg_amt_web,
+    t.avg_amt_qris,
+    t.avg_amt_atm_network,
+    t.avg_amt_auto_debit,
+    b.credit_utilization_ratio,
+    cs.credit_score,
+    cs.probability_of_default,
+    b.is_ojk_compliant,
+    -- 5. Risk flag OJK: TRUE jika utilisasi > 80% ATAU PD > 0.3 ATAU saldo turun > 30% MoM
+    (
+        COALESCE(b.credit_utilization_ratio, 0) > 0.80
+        OR COALESCE(cs.probability_of_default, 0) > 0.30
+        OR COALESCE(b.mom_balance_pct_change, 0) < -0.30
+    )                                                                           AS risk_flag
+FROM balances_with_mom b
+LEFT JOIN silver.customers c
+  ON b.customer_id = c.customer_id
+LEFT JOIN monthly_txns t
+  ON b.customer_id = t.customer_id
+ AND b.report_month = t.report_month
+LEFT JOIN latest_credit_score cs
+  ON b.customer_id = cs.customer_id;
+
+-- Unique index wajib agar mendukung REFRESH MATERIALIZED VIEW CONCURRENTLY (tanpa lock pembaca BI)
+CREATE UNIQUE INDEX idx_gold_scorecard_pk
+    ON gold.monthly_customer_health_scorecard (customer_id, report_month);
+
+CREATE INDEX idx_gold_scorecard_risk_month
+    ON gold.monthly_customer_health_scorecard (report_month, risk_flag);
+
+ANALYZE gold.monthly_customer_health_scorecard;
