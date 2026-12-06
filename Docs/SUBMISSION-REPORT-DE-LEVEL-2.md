@@ -12,7 +12,7 @@ Solusi ini merancang dan mengimplementasikan platform data end-to-end untuk **Ne
 
 1. **Soal 1 (Pipeline Optimization & Orchestration):** Mengidentifikasi **8 masalah kritis** pada kode legacy, menulis ulang pipeline PySpark Silver yang incremental, idempotent, atomic staging publish (tanpa `collect()` ke driver), tervalidasi DQ & OJK (`pytest` 4/4 PASSED), serta mengorkestrasinya dengan **Airflow 3.4 Data-Aware `Asset`**, `retries=2` (alert tepat pada kegagalan ke-3), dan consumer DAG ML Credit Scoring (SLA <= 30 menit).
 2. **Soal 2 (Advanced SQL & Regulatory Mart):** Membangun `gold.monthly_customer_health_scorecard` (point-in-time balance akhir bulan & credit score per periode, `12.000` baris, **0 diff rows** parity dengan incremental), `gold.fraud_detection_alerts` (`85.243` alerts pada dataset demo lokal), dan prosedur incremental refresh atomik (benchmark lokal `10.6x` lebih cepat untuk 1 bulan vs full rebuild).
-3. **Soal 3 (Platform Architecture AWS):** Merancang platform Hybrid Medallion AWS (`ap-southeast-3` Jakarta) dengan cost model transparan berbasis unit rate (**USD 38.610,58/bulan** base, buffer 22,8% di bawah batas USD 50.000/bulan, dilengkapi sensitivity analysis & kriteria go/no-go), capacity planning streaming Kafka 50.000 evt/s + grain-safe stream-static join + Hot/Warm/Cold tiering (749,56 TB 5 tahun), serta column-level lineage end-to-end dan roadmap audit OJK 6 bulan.
+3. **Soal 3 (Platform Architecture AWS):** Merancang platform Hybrid Medallion AWS (`ap-southeast-3` Jakarta) dengan cost model transparan berbasis unit rate (**USD 38.610,58/bulan** base, buffer 22,8% di bawah batas USD 50.000/bulan, dilengkapi sensitivity analysis), capacity planning streaming Kafka 50.000 evt/s + grain-safe stream-static join + Hot/Warm/Cold tiering (749,56 TB 5 tahun), serta column-level lineage end-to-end dan roadmap audit OJK 6 bulan.
 
 ---
 
@@ -139,7 +139,7 @@ Referensi detail & diagram pendukung: [`Docs/ARSITEKTUR-END-TO-END.md`](ARSITEKT
 
 *Catatan pemodelan:* Contoh compute `8 node x 24 jam x 2 DBU + 11 node x 3 jam x 2 DBU = 450 DBU/hari` (classic compute: VM & DBU dihitung terpisah). Belum mencakup pajak, AWS Support Plan, dan DR lintas region.
 
-#### Sensitivity Analysis & Keputusan Anggaran (Go / No-Go)
+#### Sensitivity Analysis Anggaran
 
 | Skenario | Estimasi (USD/bln) | Status terhadap Batas USD 50.000 |
 | :--- | ---: | :--- |
@@ -147,12 +147,6 @@ Referensi detail & diagram pendukung: [`Docs/ARSITEKTUR-END-TO-END.md`](ARSITEKT
 | Kompresi 2:1 (storage Hot 48,88 TB, Warm 444,16 TB, Cold 966,08 TB; +USD 5.909,76) | 44.520,34 | Sisa 5.479,66 |
 | Base + 30% biaya ELT/streaming (+USD 2.688,75) | 41.299,33 | Sisa 8.700,67 |
 | Stress gabungan: 2:1 + 30% ELT + 20% seluruh subtotal | 56.650,91 | **Melebihi 6.650,91** |
-
-**Checklist Go / No-Go Sebelum Produksi:**
-1. Ambil sampel 7–14 hari: ukuran event aktual, rasio kompresi Kafka/Parquet, rasio dedup, dan retensi per domain.
-2. Load test MSK + Spark (peak 50K/s + broker failover) serta benchmark RDS query plan, JDBC throughput, refresh Q2 (`< 15 menit` target), dan dashboard p95 (`< 5 detik`).
-3. Masukkan SKU region Jakarta, EC2/DBU, RDS Multi-AZ, S3 requests, inter-AZ traffic, dan KMS ke AWS/Databricks Pricing Calculator untuk quotation final.
-4. Aktifkan AWS Budgets alert (70% / 85% / 95%), cost tags per workload, dan autoscaling cap. Bila skenario stress melampaui budget: right-size cluster, optimalkan retensi/kompresi dengan persetujuan DGQA, atau konsolidasikan Gold regulatory ke Delta tanpa mengurangi kontrol audit.
 
 ---
 
