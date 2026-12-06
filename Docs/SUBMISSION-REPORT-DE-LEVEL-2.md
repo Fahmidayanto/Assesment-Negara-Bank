@@ -97,31 +97,7 @@ Referensi detail & diagram pendukung: [`Docs/ARSITEKTUR-END-TO-END.md`](ARSITEKT
 
 #### Diagram Arsitektur Produksi AWS (Usulan Desain)
 
-```text
-+---------------------------------------------------------------------------------------------------+
-| [Orchestration] Amazon MWAA / Apache Airflow                                                      |
-|   Asset scheduling | Q1 snapshot & DQ | Q2 incremental refresh | ML trigger <= 30m | Alerting     |
-+---------------------------------------------------------------------------------------------------+
-                                                 |
-[Sources & Ingestion]          [Processing]      v     [Medallion Lakehouse S3]      [Serving]
-Oracle Core (Read Rep.)                                +------------------------+    +----------------------+
-  -> AWS DMS CDC -> S3      +---------------------+    | Bronze Delta (S3)      |    | Databricks ML        |
-                            | Databricks Spark    | -> | Raw / immutable        | -> | Credit Scoring <=30m |
-Mobile App (50K evt/s)      | Auto Loader / Batch |    +-----------+------------+    +----------------------+
-  -> Amazon MSK (Kafka)  -> | Structured Stream.  |                v                 +----------------------+
-                            | CDC Apply + DQ      |    | Silver Delta (S3)      | -> | RDS PostgreSQL       |
-SaaS (Zendesk/Braze/Ads)    | Secrets / IAM       |    | Validated / Snapshots  |    | Selective Silver ->  |
-  -> Airbyte ECS -> S3      +---------------------+    +-----------+------------+    | dbt Gold Reg. Mart   |
-                                                                   v                 +----------+-----------+
-                                                       | Gold Delta (S3)        |               v
-                                                       | Clickstream & Engage.  | -> [BI & Laporan OJK]
-                                                       +------------------------+    Databricks SQL + PG
-                                                                   |
-+---------------------------------------------------------------------------------------------------+
-| [Governance & Security Cross-Cutting]                                                             |
-|   Databricks Unity Catalog (RBAC, PII Masking) | OpenLineage & DataHub | AWS KMS | IAM | CloudWatch |
-+---------------------------------------------------------------------------------------------------+
-```
+![Arsitektur Produksi AWS NegaraBank (Soal 3g)](../picture/3G.png)
 
 #### Pemisahan Fungsi & Keputusan Gold
 - **Bronze/Silver/Gold Delta pada S3** menyimpan histori penuh dan produk data analitik skala besar (`app_session_analytics`, `customer_engagement_metrics`).
@@ -200,15 +176,7 @@ Asumsi perencanaan: rata-rata `15.000 event/s`, peak `50.000 event/s` (dari sken
 
 #### Stream-Static Join (Grain-Safe) & Deterministik Replay
 
-```text
-[Amazon MSK]              [Bronze Delta]           [Spark Structured Streaming]         [Silver / Gold]
-Avro / 48 partitions  --> Raw replay           --> DQ / dedup (10m watermark)       --> Enriched events
-Key: customer_id          S3 checkpoint            Late/invalid -> Quarantine           Session & engagement
-                                                              ^
-                                                              | (versioned lookup: available_at <= event_timestamp)
-                                                   [silver.customer_balance_daily]
-                                                   Unique (customer_id, snapshot_date)
-```
+![Real-Time Clickstream & Stream-Static Join (Soal 3h)](../picture/3H.png)
 
 1. **Pipeline & State Management:** Avro + Schema Registry dengan key `customer_id`. Raw Bronze menyimpan `topic/partition/offset`, `event_id`, `event_timestamp`, ingestion time, dan schema version. Di Silver: validasi skema, watermark awal 10 menit, `dropDuplicates(["event_id"])` dalam horizon state; event invalid/terlambat dialihkan ke quarantine/reprocessing dari Bronze.
 2. **Menjaga Grain & Point-in-Time Correctness:** Tabel Q1 `silver.account_snapshots` bergrain `(account_id, snapshot_date)`, sehingga **tidak boleh** di-join langsung ke clickstream hanya dengan `customer_id` (1 nasabah memiliki banyak rekening -> duplikasi event). Dibentuk lookup teragregasi `silver.customer_balance_daily` dengan key unik `(customer_id, snapshot_date)`, `SUM(balance)`, `account_count`, `available_at`, dan `source_version`. Setiap event di-left-join ke tepat satu snapshot terakhir yang sudah tersedia saat event time (`available_at <= event_timestamp`), disertai flag `missing_lookup`.
@@ -234,15 +202,7 @@ Asumsi desain: raw Bronze dan enriched Silver disimpan 365 hari online; raw Bron
 
 ### 3i. Column-Level Lineage & Auditability (Mandat OJK 6 Bulan)
 
-```text
-[Oracle: ACCOUNTS.BALANCE] --> [Bronze Delta: accounts.balance] --> [Silver Delta: account_snapshots.balance]
-                                                                                     |
-[BI Metric: Total Customer Balance] <-- [PG Gold: SUM(balance) -> total_balance] <-- [PG Silver: account_snapshots.balance]
-                                                                                     |
-                                         +-------------------------------------------+
-                                         v
-                              [DataHub Catalog & Audit Evidence]
-```
+![Column-Level Lineage & Auditability OJK (Soal 3i)](../picture/3i.png)
 
 #### Instrumentasi End-to-End (5 Titik Integrasi)
 
