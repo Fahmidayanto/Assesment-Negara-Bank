@@ -38,7 +38,7 @@ default_args = {
     "owner": "data-engineering",
     "depends_on_past": False,
     "email_on_failure": False,
-    "retries": 2,  # 1 percobaan awal + 2 retry = 3 total percobaan sebelum alert engineer
+    "retries": 2,
     "retry_delay": timedelta(minutes=5),
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(minutes=20),
@@ -51,7 +51,7 @@ with DAG(
     description="Nightly Hybrid Gold DAG: MinIO Clickstream Gold (DockerOperator) + PostgreSQL OJK Mart (SQLExecuteQueryOperator)",
     default_args=default_args,
     start_date=datetime(2026, 1, 1),
-    schedule=[SILVER_READY_ASSET],  # Data-aware trigger immediately after Silver finishes
+    schedule=[SILVER_READY_ASSET],
     catchup=False,
     max_active_runs=1,
     tags=["negarabank", "gold", "ojk", "regulatory", "clickstream"],

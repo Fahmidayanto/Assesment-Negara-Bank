@@ -23,7 +23,7 @@ from _spark_operator import alert_engineer_after_max_retries, resolve_business_d
 
 logger = logging.getLogger("negarabank.airflow.credit_scoring_ml")
 
-SLA_MAX_SECONDS = 1800  # 30 minutes SLA from Silver readiness to ML consumption
+SLA_MAX_SECONDS = 1800
 
 
 def consume_silver_snapshot_for_ml(**context: Any) -> dict[str, Any]:
@@ -79,7 +79,7 @@ default_args = {
     "owner": "ml-credit-scoring",
     "depends_on_past": False,
     "email_on_failure": False,
-    "retries": 2,  # 1 percobaan awal + 2 retry = 3 total percobaan sebelum alert engineer
+    "retries": 2,
     "retry_delay": timedelta(minutes=5),
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(minutes=20),

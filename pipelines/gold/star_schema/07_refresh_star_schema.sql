@@ -1,4 +1,3 @@
--- =============================================================================
 -- Gold Star Schema (07) — Orchestrator Wrapper Procedure
 -- Menjalankan seluruh dimensi (01-04) -> ANALYZE dimensi -> seluruh fact (05-06)
 -- dalam satu entry-point untuk Airflow DAG (`negarabank_gold_reporting`).
@@ -6,7 +5,6 @@
 -- Pemakaian:
 --   CALL gold.refresh_dwh_star_schema();              -> Initial / full sync
 --   CALL gold.refresh_dwh_star_schema('2026-02-28');  -> Incremental 1 hari
--- =============================================================================
 
 CREATE OR REPLACE PROCEDURE gold.refresh_dwh_star_schema(p_as_of_date DATE DEFAULT NULL)
 LANGUAGE plpgsql

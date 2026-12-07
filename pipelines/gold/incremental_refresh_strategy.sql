@@ -1,8 +1,6 @@
--- =============================================================================
 -- Soal 2f — Incremental Refresh DDL & Procedure (PostgreSQL 16)
 -- Menggantikan full nightly refresh (45 menit) menjadi incremental per bulan
 -- dengan CREATE TABLE IF NOT EXISTS + DELETE/INSERT atomik per bulan & sinkronisasi MoM bulan berikutnya (idempotent).
--- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS gold;
 
@@ -40,10 +38,8 @@ CREATE TABLE IF NOT EXISTS gold.customer_health_scorecard_incremental (
 CREATE INDEX IF NOT EXISTS idx_gold_health_inc_month_risk
     ON gold.customer_health_scorecard_incremental (report_month, risk_flag);
 
--- -----------------------------------------------------------------------------
 -- Incremental Refresh Procedure: hanya memproses 1 bulan target (`p_report_month`)
 -- + membaca saldo bulan sebelumnya (1 bulan lookback) untuk menghitung MoM.
--- -----------------------------------------------------------------------------
 CREATE OR REPLACE PROCEDURE gold.refresh_customer_health_incremental(p_report_month DATE)
 LANGUAGE plpgsql
 AS $$

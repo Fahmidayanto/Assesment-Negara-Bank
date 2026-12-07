@@ -1,13 +1,3 @@
-"""
-Gold Lakehouse Pipeline (MinIO) — App Session Analytics (`gold.app_session_analytics`).
-
-Supports Question 3h (large-scale clickstream analytics on S3/MinIO Lakehouse):
-- Reads cleansed `s3a://<silver>/app_events` (incremental `--event-date` or `--all-dates`)
-- Aggregates session volume, active users, transaction funnel counts, and conversion rate
-  per `(event_day, device_type, screen_name)`
-- Idempotently writes partitioned Parquet to `s3a://<gold>/app_session_analytics`.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -38,31 +28,31 @@ logger = configure_logging("negarabank.gold_app_session_analytics")
 def build_app_session_analytics(events_df: DataFrame, run_id: str) -> DataFrame:
     """Aggregate clickstream events into daily session & funnel conversion metrics."""
     gold_df = (
-        events_df                                                               # ──┐
-        .groupBy("event_day", "device_type", "screen_name")                     #   │ Agregasi per hari,
-        .agg(                                                                   #   │ device, dan screen
-            F.count("event_id").alias("total_events"),                          #   │ Total interaksi
-            F.countDistinct("customer_id").alias("unique_customers"),           #   │ Active users (DAU)
-            F.countDistinct("session_id").alias("unique_sessions"),             #   │ Total sesi unik
-            F.sum(                                                              #   │ Funnel: inisiasi trx
+        events_df
+        .groupBy("event_day", "device_type", "screen_name")
+        .agg(
+            F.count("event_id").alias("total_events"),
+            F.countDistinct("customer_id").alias("unique_customers"),
+            F.countDistinct("session_id").alias("unique_sessions"),
+            F.sum(
                 F.when(F.col("event_type") == "transaction_initiated", 1).otherwise(0)
-            ).alias("txn_initiated_count"),                                     #   │
-            F.sum(                                                              #   │ Funnel: payment sukses
+            ).alias("txn_initiated_count"),
+            F.sum(
                 F.when(F.col("event_type") == "payment_complete", 1).otherwise(0)
-            ).alias("payment_complete_count"),                                  #   │
-        )                                                                       #   │
-        .withColumn(                                                            #   │ Rasio konversi funnel
-            "payment_conversion_rate",                                          #   │ (aman dari div-by-0)
-            F.round(                                                            #   │
-                F.when(                                                         #   │
-                    F.col("txn_initiated_count") > 0,                           #   │
+            ).alias("payment_complete_count"),
+        )
+        .withColumn(
+            "payment_conversion_rate",
+            F.round(
+                F.when(
+                    F.col("txn_initiated_count") > 0,
                     F.col("payment_complete_count") / F.col("txn_initiated_count"),
-                ).otherwise(F.lit(0.0)),                                        #   │
-                4,                                                              #   │
-            ),                                                                  #   │
-        )                                                                       #   │
-        .withColumn("_run_id", F.lit(run_id))                                   #   │ Audit run ID
-        .withColumn("_processed_at", F.current_timestamp())                     # ──┘ Timestamp proses
+                ).otherwise(F.lit(0.0)),
+                4,
+            ),
+        )
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_processed_at", F.current_timestamp())
     )
     return gold_df
 
@@ -98,24 +88,24 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     spark = build_spark_session("negarabank-gold-app-session-analytics")
     try:
-        events_df = spark.read.parquet(f"s3a://{silver_bucket}/app_events")     # Baca Silver app_events
+        events_df = spark.read.parquet(f"s3a://{silver_bucket}/app_events")
         if target_dt is not None:
-            events_df = events_df.filter(                                       # ──┐ Prune 1 hari saja
-                F.col("event_day") == F.lit(target_dt.isoformat()).cast("date") #   │ (incremental harian)
-            )                                                                   # ──┘
+            events_df = events_df.filter(
+                F.col("event_day") == F.lit(target_dt.isoformat()).cast("date")
+            )
 
-        gold_df = build_app_session_analytics(events_df, run_id).cache()        # Agregasi Gold
+        gold_df = build_app_session_analytics(events_df, run_id).cache()
         row_count = gold_df.count()
         if row_count <= 0:
             raise RuntimeError(f"DQ FAILED: gold.app_session_analytics empty for scope={scope}.")
 
         target_path = f"s3a://{gold_bucket}/app_session_analytics"
         (
-            gold_df.write                                                       # ──┐
-            .mode("overwrite")                                                  #   │ Dynamic partition
-            .partitionBy("event_day")                                           #   │ overwrite per hari
-            .option("compression", "snappy")                                    #   │
-            .parquet(target_path)                                               # ──┘
+            gold_df.write
+            .mode("overwrite")
+            .partitionBy("event_day")
+            .option("compression", "snappy")
+            .parquet(target_path)
         )
 
         elapsed = max(time.perf_counter() - start_ts, 0.001)

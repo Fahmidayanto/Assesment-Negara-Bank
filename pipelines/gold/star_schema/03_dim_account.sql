@@ -1,8 +1,6 @@
--- =============================================================================
 -- Gold Star Schema (03) — Account Dimension (SCD Type 2)
 -- Sumber : silver.account_snapshots (state terakhir <= as_of_date)
 -- Tracked: account_type, status, credit_limit (via MD5 row_hash)
--- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS gold;
 

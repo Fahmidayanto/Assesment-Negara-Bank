@@ -39,19 +39,19 @@ logger = configure_logging("negarabank.silver_app_events")
 def transform_app_events(bronze_df: DataFrame, run_id: str) -> DataFrame:
     """Deduplicate clickstream events and standardize categorical columns."""
     dedup_win = (
-        Window.partitionBy("event_day", "event_id")                             # ──┐ Deduplikasi hemat RAM
-        .orderBy(F.col("_ingested_at").desc())                                  # ──┘ per hari + event_id
+        Window.partitionBy("event_day", "event_id")
+        .orderBy(F.col("_ingested_at").desc())
     )
 
     silver_df = (
-        bronze_df                                                               # ──┐
-        .withColumn("_rn", F.row_number().over(dedup_win))                      #   │ Ranking per PK
-        .filter(F.col("_rn") == 1)                                              #   │ Ambil unik terbaru
-        .drop("_rn")                                                            #   │
-        .withColumn("event_type", F.lower(F.trim(F.col("event_type"))))         #   │ Standardisasi event
-        .withColumn("device_type", F.upper(F.trim(F.col("device_type"))))       #   │ Standardisasi device
-        .withColumn("_run_id", F.lit(run_id))                                   #   │ Audit run ID
-        .withColumn("_processed_at", F.current_timestamp())                     # ──┘ Timestamp proses
+        bronze_df
+        .withColumn("_rn", F.row_number().over(dedup_win))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+        .withColumn("event_type", F.lower(F.trim(F.col("event_type"))))
+        .withColumn("device_type", F.upper(F.trim(F.col("device_type"))))
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_processed_at", F.current_timestamp())
     )
 
     return silver_df.select(
@@ -120,22 +120,22 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     spark = build_spark_session("negarabank-silver-app-events")
     try:
-        bronze_df = spark.read.parquet(f"s3a://{bronze_bucket}/app_events")     # Baca Bronze app_events
+        bronze_df = spark.read.parquet(f"s3a://{bronze_bucket}/app_events")
         if target_dt is not None:
-            bronze_df = bronze_df.filter(                                       # ──┐ Prune 1 hari saja
-                F.col("event_day") == F.lit(target_dt.isoformat()).cast("date") #   │ (incremental harian)
-            )                                                                   # ──┘
+            bronze_df = bronze_df.filter(
+                F.col("event_day") == F.lit(target_dt.isoformat()).cast("date")
+            )
 
-        silver_df = transform_app_events(bronze_df, run_id)                     # Transform & dedup
-        dq = validate_app_events(silver_df)                                     # Gerbang DQ wajib
+        silver_df = transform_app_events(bronze_df, run_id)
+        dq = validate_app_events(silver_df)
 
         target_path = f"s3a://{silver_bucket}/app_events"
         (
-            silver_df.write                                                     # ──┐
-            .mode("overwrite")                                                  #   │ Dynamic partition
-            .partitionBy("event_day")                                           #   │ overwrite per hari
-            .option("compression", "snappy")                                    #   │
-            .parquet(target_path)                                               # ──┘
+            silver_df.write
+            .mode("overwrite")
+            .partitionBy("event_day")
+            .option("compression", "snappy")
+            .parquet(target_path)
         )
 
         elapsed = max(time.perf_counter() - start_ts, 0.001)

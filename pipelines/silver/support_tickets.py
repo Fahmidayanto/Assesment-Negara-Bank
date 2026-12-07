@@ -34,31 +34,31 @@ logger = configure_logging("negarabank.silver_support_tickets")
 def transform_support_tickets(bronze_df: DataFrame, run_id: str) -> DataFrame:
     """Deduplicate tickets, standardize categories, and compute resolution hours."""
     dedup_win = (
-        Window.partitionBy("ticket_id")                                         # ──┐ Deduplikasi ambil
-        .orderBy(F.col("_ingested_at").desc())                                  # ──┘ record terbaru
+        Window.partitionBy("ticket_id")
+        .orderBy(F.col("_ingested_at").desc())
     )
 
     silver_df = (
-        bronze_df                                                               # ──┐
-        .withColumn("_rn", F.row_number().over(dedup_win))                      #   │ Ranking per PK
-        .filter(F.col("_rn") == 1)                                              #   │ Ambil unik terbaru
-        .drop("_rn")                                                            #   │
-        .withColumn("category", F.upper(F.trim(F.col("category"))))             #   │ Standardisasi kategori
-        .withColumn("priority", F.upper(F.trim(F.col("priority"))))             #   │ Standardisasi prioritas
-        .withColumn("channel", F.upper(F.trim(F.col("channel"))))               #   │ Standardisasi channel
-        .withColumn("is_resolved", F.col("resolved_at").isNotNull())            #   │ Status selesai
-        .withColumn(                                                            #   │ Durasi penyelesaian
-            "resolution_hours",                                                 #   │ (jam) jika resolved
-            F.when(                                                             #   │
-                F.col("resolved_at").isNotNull(),                               #   │
-                F.round(                                                        #   │
+        bronze_df
+        .withColumn("_rn", F.row_number().over(dedup_win))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+        .withColumn("category", F.upper(F.trim(F.col("category"))))
+        .withColumn("priority", F.upper(F.trim(F.col("priority"))))
+        .withColumn("channel", F.upper(F.trim(F.col("channel"))))
+        .withColumn("is_resolved", F.col("resolved_at").isNotNull())
+        .withColumn(
+            "resolution_hours",
+            F.when(
+                F.col("resolved_at").isNotNull(),
+                F.round(
                     (F.unix_timestamp("resolved_at") - F.unix_timestamp("created_at")) / 3600.0,
-                    2,                                                          #   │
-                ),                                                              #   │
-            ),                                                                  #   │
-        )                                                                       #   │
-        .withColumn("_run_id", F.lit(run_id))                                   #   │ Audit run ID
-        .withColumn("_processed_at", F.current_timestamp())                     # ──┘ Timestamp proses
+                    2,
+                ),
+            ),
+        )
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_processed_at", F.current_timestamp())
     )
 
     return silver_df.select(
@@ -111,15 +111,15 @@ def main() -> int:
     spark = build_spark_session("negarabank-silver-support-tickets", dynamic_overwrite=False)
     try:
         bronze_df = spark.read.parquet(f"s3a://{bronze_bucket}/support_tickets")
-        silver_df = transform_support_tickets(bronze_df, run_id).cache()        # Transform & hitung SLA
-        dq = validate_support_tickets(silver_df)                                # Gerbang DQ wajib
+        silver_df = transform_support_tickets(bronze_df, run_id).cache()
+        dq = validate_support_tickets(silver_df)
 
         target_path = f"s3a://{silver_bucket}/support_tickets"
         (
-            silver_df.write                                                     # ──┐
-            .mode("overwrite")                                                  #   │ Tulis Silver Parquet
-            .option("compression", "snappy")                                    #   │
-            .parquet(target_path)                                               # ──┘
+            silver_df.write
+            .mode("overwrite")
+            .option("compression", "snappy")
+            .parquet(target_path)
         )
 
         elapsed = max(time.perf_counter() - start_ts, 0.001)

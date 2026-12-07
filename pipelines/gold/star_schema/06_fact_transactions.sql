@@ -1,8 +1,6 @@
--- =============================================================================
 -- Gold Star Schema (06) — Transaction Fact: Granular Atomic Transactions
 -- Grain  : 1 baris per txn_id
 -- Update : Full TRUNCATE+INSERT (NULL) atau Incremental DELETE+INSERT per date_key
--- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS gold;
 

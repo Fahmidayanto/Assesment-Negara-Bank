@@ -1,9 +1,7 @@
--- =============================================================================
 -- Gold Star Schema (04) — Merchant Dimension (SCD Type 1)
 -- Sumber : silver.merchant_locations (turunan reference_id transaksi di sandbox;
 --          master merchant resmi di produksi)
 -- Update : Upsert ON CONFLICT DO UPDATE (full saat initial, scoped per hari saat incremental)
--- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS gold;
 

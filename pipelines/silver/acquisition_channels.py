@@ -34,22 +34,22 @@ logger = configure_logging("negarabank.silver_acquisition_channels")
 def transform_acquisition_channels(bronze_df: DataFrame, run_id: str) -> DataFrame:
     """Deduplicate acquisition records and standardize channel/campaign fields."""
     dedup_win = (
-        Window.partitionBy("customer_id")                                       # ──┐ Deduplikasi ambil
-        .orderBy(F.col("_ingested_at").desc())                                  # ──┘ record terbaru
+        Window.partitionBy("customer_id")
+        .orderBy(F.col("_ingested_at").desc())
     )
 
     silver_df = (
-        bronze_df                                                               # ──┐
-        .withColumn("_rn", F.row_number().over(dedup_win))                      #   │ Ranking per PK
-        .filter(F.col("_rn") == 1)                                              #   │ Ambil unik terbaru
-        .drop("_rn")                                                            #   │
-        .withColumn("channel", F.upper(F.trim(F.col("channel"))))               #   │ Standardisasi channel
-        .withColumn(                                                            #   │ Isi NULL campaign_id
-            "campaign_id",                                                      #   │ menjadi 'DIRECT'
+        bronze_df
+        .withColumn("_rn", F.row_number().over(dedup_win))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+        .withColumn("channel", F.upper(F.trim(F.col("channel"))))
+        .withColumn(
+            "campaign_id",
             F.coalesce(F.nullif(F.trim(F.col("campaign_id")), F.lit("")), F.lit("DIRECT")),
-        )                                                                       #   │
-        .withColumn("_run_id", F.lit(run_id))                                   #   │ Audit run ID
-        .withColumn("_processed_at", F.current_timestamp())                     # ──┘ Timestamp proses
+        )
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_processed_at", F.current_timestamp())
     )
 
     return silver_df.select(
@@ -89,15 +89,15 @@ def main() -> int:
     )
     try:
         bronze_df = spark.read.parquet(f"s3a://{bronze_bucket}/acquisition_channels")
-        silver_df = transform_acquisition_channels(bronze_df, run_id).cache()   # Transform & normalisasi
-        dq = validate_acquisition_channels(silver_df)                           # Gerbang DQ wajib
+        silver_df = transform_acquisition_channels(bronze_df, run_id).cache()
+        dq = validate_acquisition_channels(silver_df)
 
         target_path = f"s3a://{silver_bucket}/acquisition_channels"
         (
-            silver_df.write                                                     # ──┐
-            .mode("overwrite")                                                  #   │ Tulis Silver Parquet
-            .option("compression", "snappy")                                    #   │
-            .parquet(target_path)                                               # ──┘
+            silver_df.write
+            .mode("overwrite")
+            .option("compression", "snappy")
+            .parquet(target_path)
         )
 
         elapsed = max(time.perf_counter() - start_ts, 0.001)

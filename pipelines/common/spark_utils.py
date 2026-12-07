@@ -37,20 +37,20 @@ def build_spark_session(
 
     # Bangun SparkSession terpusat untuk semua layer Medallion tanpa hardcode secret
     builder = (
-        SparkSession.builder                                                    # ──┐
-        .appName(app_name)                                                      #   │ Konfigurasi inti Spark
-        .config("spark.sql.adaptive.enabled", "true")                           #   │ AQE & shuffle partitions
-        .config("spark.sql.shuffle.partitions", parts)                          #   │
-        .config("spark.hadoop.fs.s3a.endpoint", endpoint)                       #   │ Koneksi S3A MinIO
-        .config("spark.hadoop.fs.s3a.access.key", access_key)                   #   │ kredensial via env
-        .config("spark.hadoop.fs.s3a.secret.key", secret_key)                   #   │
-        .config("spark.hadoop.fs.s3a.path.style.access", "true")                # ──┘
+        SparkSession.builder
+        .appName(app_name)
+        .config("spark.sql.adaptive.enabled", "true")
+        .config("spark.sql.shuffle.partitions", parts)
+        .config("spark.hadoop.fs.s3a.endpoint", endpoint)
+        .config("spark.hadoop.fs.s3a.access.key", access_key)
+        .config("spark.hadoop.fs.s3a.secret.key", secret_key)
+        .config("spark.hadoop.fs.s3a.path.style.access", "true")
     )
 
     if dynamic_overwrite:
         builder = builder.config(
-            "spark.sql.sources.partitionOverwriteMode",                         # ──┐ Idempotent overwrite
-            "dynamic",                                                          # ──┘ per partisi tanggal
+            "spark.sql.sources.partitionOverwriteMode",
+            "dynamic",
         )
 
     # Integrasi Column-Level Lineage (Soal 3i) — aktif saat OPENLINEAGE_ENABLED=true
@@ -58,16 +58,16 @@ def build_spark_session(
         ol_url = require_env("OPENLINEAGE_URL")
         ol_ns = os.getenv("OPENLINEAGE_NAMESPACE", "negarabank-prod")
         builder = (
-            builder                                                             # ──┐
-            .config(                                                            #   │ Listener OpenLineage
-                "spark.extraListeners",                                         #   │ untuk column-level
-                "io.openlineage.spark.agent.OpenLineageSparkListener",          #   │ lineage end-to-end
-            )                                                                   #   │ (Soal 3i)
-            .config("spark.openlineage.transport.type", "http")                 #   │
-            .config("spark.openlineage.transport.url", ol_url)                  #   │
-            .config("spark.openlineage.namespace", ol_ns)                       # ──┘
+            builder
+            .config(
+                "spark.extraListeners",
+                "io.openlineage.spark.agent.OpenLineageSparkListener",
+            )
+            .config("spark.openlineage.transport.type", "http")
+            .config("spark.openlineage.transport.url", ol_url)
+            .config("spark.openlineage.namespace", ol_ns)
         )
 
     spark = builder.getOrCreate()
-    spark.sparkContext.setLogLevel("WARN")                                      # Kurangi noise log JVM
+    spark.sparkContext.setLogLevel("WARN")
     return spark

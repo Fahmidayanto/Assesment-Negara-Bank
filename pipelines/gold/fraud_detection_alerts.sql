@@ -1,10 +1,8 @@
--- =============================================================================
 -- Soal 2e — Gold Layer: Fraud Detection Alerts (PostgreSQL 16)
 -- Source : STRICTLY silver.transactions + silver.account_snapshots + silver.merchant_locations
 -- Note   : `silver.merchant_locations` diturunkan deterministik dari reference_id
 --          karena dataset CSV resmi tidak menyertakan file merchants.csv terpisah.
 -- Output : gold.fraud_detection_alerts (customer_id, alert_type, alert_date, details_json)
--- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS gold;
 
@@ -35,9 +33,7 @@ customer_txns AS (
       ON t.account_id = ao.account_id
     WHERE t.is_completed = TRUE
 ),
--- -----------------------------------------------------------------------------
 -- Pola 1: >= 5 transaksi dalam jendela waktu 1 jam (Window Function RANGE)
--- -----------------------------------------------------------------------------
 velocity_1h AS (
     SELECT
         customer_id,
@@ -54,40 +50,36 @@ velocity_1h AS (
 alerts_velocity AS (
     SELECT
         customer_id,
-        'HIGH_VELOCITY_1H'::VARCHAR(30)                                         AS alert_type,
-        txn_day                                                                 AS alert_date,
+        'HIGH_VELOCITY_1H'::VARCHAR(30) AS alert_type,
+        txn_day AS alert_date,
         jsonb_build_object(
             'max_txns_in_1h', MAX(txns_in_1h),
             'first_trigger_ts', MIN(txn_date),
             'last_trigger_ts', MAX(txn_date),
             'sample_txn_id', MIN(txn_id)
-        )                                                                       AS details_json
+        ) AS details_json
     FROM velocity_1h
     WHERE txns_in_1h >= 5
     GROUP BY customer_id, txn_day
 ),
--- -----------------------------------------------------------------------------
 -- Pola 2: Transaksi di >= 3 kota berbeda pada hari yang sama (join merchant_locations)
--- -----------------------------------------------------------------------------
 alerts_multi_city AS (
     SELECT
         ct.customer_id,
-        'MULTI_CITY_SAME_DAY'::VARCHAR(30)                                      AS alert_type,
-        ct.txn_day                                                              AS alert_date,
+        'MULTI_CITY_SAME_DAY'::VARCHAR(30) AS alert_type,
+        ct.txn_day AS alert_date,
         jsonb_build_object(
             'distinct_cities', COUNT(DISTINCT ml.merchant_city),
             'cities', jsonb_agg(DISTINCT ml.merchant_city),
             'txn_count', COUNT(*)
-        )                                                                       AS details_json
+        ) AS details_json
     FROM customer_txns ct
     JOIN silver.merchant_locations ml
       ON ct.reference_id = ml.reference_id
     GROUP BY ct.customer_id, ct.txn_day
     HAVING COUNT(DISTINCT ml.merchant_city) >= 3
 ),
--- -----------------------------------------------------------------------------
 -- Pola 3: 1 transaksi dengan nominal > 3x rata-rata transaksi 30 hari nasabah
--- -----------------------------------------------------------------------------
 rolling_30d AS (
     SELECT
         customer_id,
@@ -110,8 +102,8 @@ rolling_30d AS (
 alerts_anomalous_amount AS (
     SELECT
         customer_id,
-        'ANOMALOUS_AMOUNT_3X'::VARCHAR(30)                                      AS alert_type,
-        txn_day                                                                 AS alert_date,
+        'ANOMALOUS_AMOUNT_3X'::VARCHAR(30) AS alert_type,
+        txn_day AS alert_date,
         jsonb_build_object(
             'txn_id', txn_id,
             'txn_ts', txn_date,
@@ -119,7 +111,7 @@ alerts_anomalous_amount AS (
             'avg_30d_amount', ROUND(avg_30d_amount, 2),
             'ratio_to_30d_avg', ROUND(amount_abs / NULLIF(avg_30d_amount, 0), 2),
             'prior_30d_txn_count', prior_30d_txn_count
-        )                                                                       AS details_json
+        ) AS details_json
     FROM rolling_30d
     WHERE prior_30d_txn_count >= 1
       AND avg_30d_amount > 0

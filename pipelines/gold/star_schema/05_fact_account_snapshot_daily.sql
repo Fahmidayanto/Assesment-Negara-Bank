@@ -1,8 +1,6 @@
--- =============================================================================
 -- Gold Star Schema (05) — Periodic Snapshot Fact: Daily Account Balance
 -- Grain  : 1 baris per (date_key, account_sk)
 -- Update : Full TRUNCATE+INSERT (NULL) atau Incremental DELETE+INSERT per date_key
--- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS gold;
 

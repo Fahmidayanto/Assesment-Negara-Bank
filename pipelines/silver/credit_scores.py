@@ -35,32 +35,32 @@ logger = configure_logging("negarabank.silver_credit_scores")
 def transform_credit_scores(bronze_df: DataFrame, run_id: str) -> DataFrame:
     """Deduplicate credit scores and flag OJK > 100-point jump anomalies."""
     dedup_win = (
-        Window.partitionBy("score_id")                                          # ──┐ Deduplikasi ambil
-        .orderBy(F.col("_ingested_at").desc())                                  # ──┘ record terbaru
+        Window.partitionBy("score_id")
+        .orderBy(F.col("_ingested_at").desc())
     )
     history_win = (
-        Window.partitionBy("customer_id")                                       # ──┐ Urutkan skor per
-        .orderBy(F.col("score_date").asc(), F.col("score_id").asc())            # ──┘ nasabah kronologis
+        Window.partitionBy("customer_id")
+        .orderBy(F.col("score_date").asc(), F.col("score_id").asc())
     )
 
     # Deduplikasi, cek lonjakan skor > 100 poin (aturan OJK), dan tambah audit cols
     silver_df = (
-        bronze_df                                                               # ──┐
-        .withColumn("_rn", F.row_number().over(dedup_win))                      #   │ Ranking per PK
-        .filter(F.col("_rn") == 1)                                              #   │ Ambil unik terbaru
-        .drop("_rn")                                                            #   │
-        .withColumn("model_version", F.trim(F.col("model_version")))            #   │ Bersihkan spasi
+        bronze_df
+        .withColumn("_rn", F.row_number().over(dedup_win))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+        .withColumn("model_version", F.trim(F.col("model_version")))
         .withColumn("prev_credit_score", F.lag("credit_score").over(history_win))
-        .withColumn(                                                            #   │ Flag anomali OJK:
-            "dq_score_jump_anomaly",                                            #   │ lompatan > 100 poin
-            F.when(                                                             #   │ antar asesmen
-                F.col("prev_credit_score").isNotNull()                          #   │
+        .withColumn(
+            "dq_score_jump_anomaly",
+            F.when(
+                F.col("prev_credit_score").isNotNull()
                 & (F.abs(F.col("credit_score") - F.col("prev_credit_score")) > 100),
-                F.lit(True),                                                    #   │
-            ).otherwise(F.lit(False)),                                          #   │
-        )                                                                       #   │
-        .withColumn("_run_id", F.lit(run_id))                                   #   │ Audit run ID
-        .withColumn("_processed_at", F.current_timestamp())                     # ──┘ Timestamp proses
+                F.lit(True),
+            ).otherwise(F.lit(False)),
+        )
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_processed_at", F.current_timestamp())
     )
 
     return silver_df.select(
@@ -124,16 +124,16 @@ def main() -> int:
 
     spark = build_spark_session("negarabank-silver-credit-scores", dynamic_overwrite=False)
     try:
-        bronze_df = spark.read.parquet(f"s3a://{bronze_bucket}/credit_scores")  # Baca Bronze scores
-        silver_df = transform_credit_scores(bronze_df, run_id).cache()          # Transform & cek OJK
-        dq = validate_credit_scores(silver_df)                                  # Gerbang DQ wajib
+        bronze_df = spark.read.parquet(f"s3a://{bronze_bucket}/credit_scores")
+        silver_df = transform_credit_scores(bronze_df, run_id).cache()
+        dq = validate_credit_scores(silver_df)
 
         target_path = f"s3a://{silver_bucket}/credit_scores"
         (
-            silver_df.write                                                     # ──┐
-            .mode("overwrite")                                                  #   │ Tulis Silver Parquet
-            .option("compression", "snappy")                                    #   │
-            .parquet(target_path)                                               # ──┘
+            silver_df.write
+            .mode("overwrite")
+            .option("compression", "snappy")
+            .parquet(target_path)
         )
 
         elapsed = max(time.perf_counter() - start_ts, 0.001)

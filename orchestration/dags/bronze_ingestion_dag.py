@@ -35,7 +35,7 @@ default_args = {
     "owner": "data-engineering",
     "depends_on_past": False,
     "email_on_failure": False,
-    "retries": 2,  # 1 percobaan awal + 2 retry = 3 total percobaan sebelum alert engineer
+    "retries": 2,
     "retry_delay": timedelta(minutes=5),
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(minutes=20),
@@ -48,7 +48,7 @@ with DAG(
     description="Nightly parallel Bronze ingestion (7 official NegaraBank tables -> MinIO S3 via DockerOperator)",
     default_args=default_args,
     start_date=datetime(2026, 1, 1),
-    schedule="30 17 * * *",  # 00:30 WIB daily (UTC+7)
+    schedule="30 17 * * *",
     catchup=False,
     max_active_runs=1,
     tags=["negarabank", "bronze", "ingestion", "minio"],

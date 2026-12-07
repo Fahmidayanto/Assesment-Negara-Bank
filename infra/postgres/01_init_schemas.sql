@@ -1,15 +1,11 @@
--- =============================================================================
 -- NegaraBank Serving Data Warehouse — Schema & Table Initialization (PostgreSQL 16)
 -- Medallion Layers: bronze (raw reference) -> silver (snapshots) -> gold (OJK/BI)
--- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS bronze;
 CREATE SCHEMA IF NOT EXISTS silver;
 CREATE SCHEMA IF NOT EXISTS gold;
 
--- -----------------------------------------------------------------------------
 -- BRONZE LAYER TABLES (Aligned with Shared Database Schema + Official CSVs)
--- -----------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS bronze.customers (
     customer_id       VARCHAR(15)   PRIMARY KEY,
@@ -96,9 +92,7 @@ CREATE TABLE IF NOT EXISTS bronze.merchant_locations (
     merchant_province VARCHAR(30)  NOT NULL
 );
 
--- -----------------------------------------------------------------------------
 -- SILVER LAYER TABLE (Published Downstream from MinIO S3 Parquet — Soal 1b)
--- -----------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS silver.account_snapshots (
     snapshot_date         DATE           NOT NULL,

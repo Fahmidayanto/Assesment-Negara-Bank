@@ -34,32 +34,32 @@ logger = configure_logging("negarabank.silver_customers")
 def transform_customers(bronze_df: DataFrame, run_id: str) -> DataFrame:
     """Deduplicate customers, standardize text fields, and mask PII per OJK rules."""
     dedup_win = (
-        Window.partitionBy("customer_id")                                       # ──┐ Deduplikasi ambil
-        .orderBy(F.col("_ingested_at").desc())                                  # ──┘ record terbaru
+        Window.partitionBy("customer_id")
+        .orderBy(F.col("_ingested_at").desc())
     )
 
     # Bersihkan string, terapkan OJK PII masking (NIK & phone), dan tambah audit cols
     silver_df = (
-        bronze_df                                                               # ──┐
-        .withColumn("_rn", F.row_number().over(dedup_win))                      #   │ Ranking per PK
-        .filter(F.col("_rn") == 1)                                              #   │ Ambil unik terbaru
-        .drop("_rn")                                                            #   │
-        .withColumn("kyc_status", F.upper(F.trim(F.col("kyc_status"))))         #   │ Standardisasi KYC
-        .withColumn("segment", F.upper(F.trim(F.col("segment"))))               #   │ Standardisasi segmen
-        .withColumn("nik_sha256", F.sha2(F.col("nik"), 256))                    #   │ Hash NIK utk dedup
-        .withColumn(                                                            #   │ Masking NIK 16 digit
-            "nik_masked",                                                       #   │ (tampil 4 digit akhir)
-            F.concat(F.lit("************"), F.substring(F.col("nik"), -4, 4)),  #   │
-        )                                                                       #   │
-        .withColumn(                                                            #   │ Masking nomor HP
-            "phone_masked",                                                     #   │ (tampil 4 digit akhir)
-            F.when(                                                             #   │
-                F.col("phone").isNotNull() & (F.length(F.col("phone")) >= 4),   #   │
-                F.concat(F.lit("*******"), F.substring(F.col("phone"), -4, 4)), #   │
-            ),                                                                  #   │
-        )                                                                       #   │
-        .withColumn("_run_id", F.lit(run_id))                                   #   │ Audit run ID
-        .withColumn("_processed_at", F.current_timestamp())                     # ──┘ Timestamp proses
+        bronze_df
+        .withColumn("_rn", F.row_number().over(dedup_win))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+        .withColumn("kyc_status", F.upper(F.trim(F.col("kyc_status"))))
+        .withColumn("segment", F.upper(F.trim(F.col("segment"))))
+        .withColumn("nik_sha256", F.sha2(F.col("nik"), 256))
+        .withColumn(
+            "nik_masked",
+            F.concat(F.lit("************"), F.substring(F.col("nik"), -4, 4)),
+        )
+        .withColumn(
+            "phone_masked",
+            F.when(
+                F.col("phone").isNotNull() & (F.length(F.col("phone")) >= 4),
+                F.concat(F.lit("*******"), F.substring(F.col("phone"), -4, 4)),
+            ),
+        )
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_processed_at", F.current_timestamp())
     )
 
     return silver_df.select(
@@ -114,16 +114,16 @@ def main() -> int:
 
     spark = build_spark_session("negarabank-silver-customers", dynamic_overwrite=False)
     try:
-        bronze_df = spark.read.parquet(f"s3a://{bronze_bucket}/customers")      # Baca Bronze customers
-        silver_df = transform_customers(bronze_df, run_id).cache()              # Transform & mask PII
-        dq = validate_customers(silver_df)                                      # Gerbang DQ wajib
+        bronze_df = spark.read.parquet(f"s3a://{bronze_bucket}/customers")
+        silver_df = transform_customers(bronze_df, run_id).cache()
+        dq = validate_customers(silver_df)
 
         target_path = f"s3a://{silver_bucket}/customers"
         (
-            silver_df.write                                                     # ──┐
-            .mode("overwrite")                                                  #   │ Tulis Silver Parquet
-            .option("compression", "snappy")                                    #   │ (PII sudah dimask)
-            .parquet(target_path)                                               # ──┘
+            silver_df.write
+            .mode("overwrite")
+            .option("compression", "snappy")
+            .parquet(target_path)
         )
 
         elapsed = max(time.perf_counter() - start_ts, 0.001)

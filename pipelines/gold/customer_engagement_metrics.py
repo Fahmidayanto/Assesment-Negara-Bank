@@ -1,14 +1,3 @@
-"""
-Gold Lakehouse Pipeline (MinIO) — Customer Engagement Metrics (`gold.customer_engagement_metrics`).
-
-Directly implements the Question 3h cross-domain join:
-- Joins clickstream behavior (`s3a://<silver>/app_events`) with batch account snapshots
-  from Question 1 (`s3a://<silver>/account_snapshots`) and masked customer segment
-  (`s3a://<silver>/customers`)
-- Outputs per-customer daily engagement & balance metrics partitioned by `snapshot_date`
-  into `s3a://<gold>/customer_engagement_metrics`.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -47,54 +36,54 @@ def build_customer_engagement_metrics(
     """Join daily clickstream events with batch account snapshots & customer segments."""
     # 1. Agregasi aktivitas clickstream per nasabah
     event_agg_df = (
-        events_df                                                               # ──┐
-        .groupBy("customer_id")                                                 #   │ Agregasi event harian
-        .agg(                                                                   #   │ per nasabah
-            F.count("event_id").alias("daily_event_count"),                     #   │
-            F.countDistinct("session_id").alias("daily_session_count"),         #   │
-            F.countDistinct("screen_name").alias("distinct_screens_visited"),   #   │
-            F.sum(                                                              #   │
+        events_df
+        .groupBy("customer_id")
+        .agg(
+            F.count("event_id").alias("daily_event_count"),
+            F.countDistinct("session_id").alias("daily_session_count"),
+            F.countDistinct("screen_name").alias("distinct_screens_visited"),
+            F.sum(
                 F.when(F.col("event_type") == "payment_complete", 1).otherwise(0)
-            ).alias("app_payments_completed"),                                  #   │
-        )                                                                       # ──┘
+            ).alias("app_payments_completed"),
+        )
     )
 
     # 2. Ringkas batch account snapshot dari Soal 1 per nasabah
     acct_agg_df = (
-        snapshots_df                                                            # ──┐
-        .groupBy("customer_id")                                                 #   │ Agregasi rekening
-        .agg(                                                                   #   │ dari Soal 1 per
-            F.countDistinct("account_id").alias("total_accounts"),              #   │ nasabah
-            F.sum("balance").cast(DecimalType(18, 2)).alias("total_balance"),   #   │
-            F.sum("daily_txn_count").alias("batch_daily_txn_count"),            #   │
-        )                                                                       # ──┘
+        snapshots_df
+        .groupBy("customer_id")
+        .agg(
+            F.countDistinct("account_id").alias("total_accounts"),
+            F.sum("balance").cast(DecimalType(18, 2)).alias("total_balance"),
+            F.sum("daily_txn_count").alias("batch_daily_txn_count"),
+        )
     )
 
     # 3. Join clickstream + batch account snapshot + segmen nasabah (PII sudah ter-mask)
-    cust_dim_df = customers_df.select("customer_id", "segment", "kyc_status")   # Dimensi nasabah bersih
+    cust_dim_df = customers_df.select("customer_id", "segment", "kyc_status")
     gold_df = (
-        acct_agg_df                                                             # ──┐
-        .join(event_agg_df, on="customer_id", how="left")                       #   │ Join event + batch
-        .join(F.broadcast(cust_dim_df), on="customer_id", how="left")           #   │ Broadcast segmen
+        acct_agg_df
+        .join(event_agg_df, on="customer_id", how="left")
+        .join(F.broadcast(cust_dim_df), on="customer_id", how="left")
         .withColumn("daily_event_count", F.coalesce(F.col("daily_event_count"), F.lit(0)))
         .withColumn("daily_session_count", F.coalesce(F.col("daily_session_count"), F.lit(0)))
-        .withColumn(                                                            #   │
-            "distinct_screens_visited",                                         #   │
-            F.coalesce(F.col("distinct_screens_visited"), F.lit(0)),            #   │
-        )                                                                       #   │
-        .withColumn(                                                            #   │
-            "app_payments_completed",                                           #   │
-            F.coalesce(F.col("app_payments_completed"), F.lit(0)),              #   │
-        )                                                                       #   │
-        .withColumn(                                                            #   │ Klasifikasi tier
-            "engagement_tier",                                                  #   │ keaktifan digital
-            F.when(F.col("daily_event_count") >= 10, F.lit("HIGH"))             #   │
-            .when(F.col("daily_event_count") >= 1, F.lit("MEDIUM"))             #   │
-            .otherwise(F.lit("INACTIVE")),                                      #   │
-        )                                                                       #   │
-        .withColumn("snapshot_date", F.lit(snapshot_str).cast("date"))          #   │ Partisi tanggal
-        .withColumn("_run_id", F.lit(run_id))                                   #   │ Audit run ID
-        .withColumn("_processed_at", F.current_timestamp())                     # ──┘ Timestamp proses
+        .withColumn(
+            "distinct_screens_visited",
+            F.coalesce(F.col("distinct_screens_visited"), F.lit(0)),
+        )
+        .withColumn(
+            "app_payments_completed",
+            F.coalesce(F.col("app_payments_completed"), F.lit(0)),
+        )
+        .withColumn(
+            "engagement_tier",
+            F.when(F.col("daily_event_count") >= 10, F.lit("HIGH"))
+            .when(F.col("daily_event_count") >= 1, F.lit("MEDIUM"))
+            .otherwise(F.lit("INACTIVE")),
+        )
+        .withColumn("snapshot_date", F.lit(snapshot_str).cast("date"))
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_processed_at", F.current_timestamp())
     )
     return gold_df
 
@@ -126,14 +115,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         # Partition pruning pada kedua sumber Silver (clickstream + batch account snapshot)
         events_df = (
-            spark.read.parquet(f"s3a://{silver_bucket}/app_events")             # ──┐ Prune event 1 hari
-            .filter(F.col("event_day") == F.lit(snap_str).cast("date"))         # ──┘
+            spark.read.parquet(f"s3a://{silver_bucket}/app_events")
+            .filter(F.col("event_day") == F.lit(snap_str).cast("date"))
         )
         snapshots_df = (
-            spark.read.parquet(f"s3a://{silver_bucket}/account_snapshots")      # ──┐ Prune snapshot 1 hari
-            .filter(F.col("snapshot_date") == F.lit(snap_str).cast("date"))     # ──┘
+            spark.read.parquet(f"s3a://{silver_bucket}/account_snapshots")
+            .filter(F.col("snapshot_date") == F.lit(snap_str).cast("date"))
         )
-        customers_df = spark.read.parquet(f"s3a://{silver_bucket}/customers")   # Dimensi nasabah Silver
+        customers_df = spark.read.parquet(f"s3a://{silver_bucket}/customers")
 
         gold_df = build_customer_engagement_metrics(
             events_df, snapshots_df, customers_df, snap_str, run_id
@@ -145,11 +134,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         target_path = f"s3a://{gold_bucket}/customer_engagement_metrics"
         (
-            gold_df.write                                                       # ──┐
-            .mode("overwrite")                                                  #   │ Dynamic partition
-            .partitionBy("snapshot_date")                                       #   │ overwrite per tanggal
-            .option("compression", "snappy")                                    #   │
-            .parquet(target_path)                                               # ──┘
+            gold_df.write
+            .mode("overwrite")
+            .partitionBy("snapshot_date")
+            .option("compression", "snappy")
+            .parquet(target_path)
         )
 
         elapsed = max(time.perf_counter() - start_ts, 0.001)

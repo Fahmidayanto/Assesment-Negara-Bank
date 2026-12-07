@@ -1,8 +1,6 @@
--- =============================================================================
 -- Gold Star Schema (02) — Customer Dimension (SCD Type 2)
 -- Sumber : silver.customers (PII-masked OJK)
 -- Tracked: city, province, kyc_status, segment, risk_score (via MD5 row_hash)
--- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS gold;
 

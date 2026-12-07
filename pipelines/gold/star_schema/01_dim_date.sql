@@ -1,8 +1,6 @@
--- =============================================================================
 -- Gold Star Schema (01) — Conformed Date Dimension
 -- Grain  : 1 baris per tanggal kalender (date_key INT YYYYMMDD)
 -- Update : Idempotent Append (ON CONFLICT DO NOTHING)
--- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS gold;
 

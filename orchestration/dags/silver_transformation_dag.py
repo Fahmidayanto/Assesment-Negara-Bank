@@ -60,7 +60,7 @@ default_args = {
     "owner": "data-engineering",
     "depends_on_past": False,
     "email_on_failure": False,
-    "retries": 2,  # 1 percobaan awal + 2 retry = 3 total percobaan sebelum alert engineer
+    "retries": 2,
     "retry_delay": timedelta(minutes=5),
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(minutes=20),
@@ -73,7 +73,7 @@ with DAG(
     description="Nightly parallel Silver ELT (7 tables via DockerOperator) + trigger Credit Scoring ML (<= 30m SLA)",
     default_args=default_args,
     start_date=datetime(2026, 1, 1),
-    schedule=[BRONZE_READY_ASSET],  # Data-aware trigger immediately after Bronze finishes
+    schedule=[BRONZE_READY_ASSET],
     catchup=False,
     max_active_runs=1,
     tags=["negarabank", "silver", "ojk", "credit-scoring"],

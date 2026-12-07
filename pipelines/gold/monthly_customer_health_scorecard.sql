@@ -1,8 +1,6 @@
--- =============================================================================
 -- Soal 2d — Gold Layer: Monthly Customer Health Scorecard (PostgreSQL 16)
 -- Source : STRICTLY silver.* (account_snapshots, transactions, credit_scores, customers)
 -- Output : gold.monthly_customer_health_scorecard (Materialized View + Unique Index)
--- =============================================================================
 
 CREATE SCHEMA IF NOT EXISTS gold;
 

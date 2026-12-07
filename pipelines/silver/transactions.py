@@ -46,28 +46,28 @@ def parse_date(raw: str) -> date:
 def transform_transactions(bronze_df: DataFrame, run_id: str) -> DataFrame:
     """Deduplicate transactions on (txn_day, txn_id) and standardize columns."""
     dedup_win = (
-        Window.partitionBy("txn_day", "txn_id")                                 # ──┐ Deduplikasi hemat RAM
-        .orderBy(F.col("_ingested_at").desc())                                  # ──┘ per hari + txn_id
+        Window.partitionBy("txn_day", "txn_id")
+        .orderBy(F.col("_ingested_at").desc())
     )
 
     # Bersihkan string, tambahkan flag analitik, dan kolom audit OJK
     silver_df = (
-        bronze_df                                                               # ──┐
-        .withColumn("_rn", F.row_number().over(dedup_win))                      #   │ Ranking per txn_id
-        .filter(F.col("_rn") == 1)                                              #   │ Ambil unik terbaru
-        .drop("_rn")                                                            #   │
-        .withColumn("txn_type", F.upper(F.trim(F.col("txn_type"))))             #   │ Standardisasi tipe
-        .withColumn("channel", F.upper(F.trim(F.col("channel"))))               #   │ Standardisasi channel
-        .withColumn("status", F.upper(F.trim(F.col("status"))))                 #   │ Standardisasi status
-        .withColumn("is_completed", F.col("status") == F.lit("COMPLETED"))      #   │ Flag transaksi sah
-        .withColumn("amount_abs", F.abs(F.col("amount")))                       #   │ Nominal absolut (Rp)
-        .withColumn(                                                            #   │ Arah arus kas:
-            "txn_direction",                                                    #   │ IN vs OUT
-            F.when(F.col("txn_type").isin(*CREDIT_TYPES), F.lit("IN"))          #   │
-            .otherwise(F.lit("OUT")),                                           #   │
-        )                                                                       #   │
-        .withColumn("_run_id", F.lit(run_id))                                   #   │ Audit run ID
-        .withColumn("_processed_at", F.current_timestamp())                     # ──┘ Timestamp proses
+        bronze_df
+        .withColumn("_rn", F.row_number().over(dedup_win))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+        .withColumn("txn_type", F.upper(F.trim(F.col("txn_type"))))
+        .withColumn("channel", F.upper(F.trim(F.col("channel"))))
+        .withColumn("status", F.upper(F.trim(F.col("status"))))
+        .withColumn("is_completed", F.col("status") == F.lit("COMPLETED"))
+        .withColumn("amount_abs", F.abs(F.col("amount")))
+        .withColumn(
+            "txn_direction",
+            F.when(F.col("txn_type").isin(*CREDIT_TYPES), F.lit("IN"))
+            .otherwise(F.lit("OUT")),
+        )
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_processed_at", F.current_timestamp())
     )
 
     return silver_df.select(
@@ -178,28 +178,28 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     spark = build_spark_session("negarabank-silver-transactions")
     try:
-        bronze_df = spark.read.parquet(f"s3a://{bronze_bucket}/transactions")   # Baca Bronze transactions
+        bronze_df = spark.read.parquet(f"s3a://{bronze_bucket}/transactions")
 
         if args.txn_date:
-            bronze_df = bronze_df.filter(                                       # ──┐ Prune 1 hari saja
-                F.col("txn_day") == F.lit(target_dt.isoformat()).cast("date")   #   │ (incremental harian)
-            )                                                                   # ──┘
+            bronze_df = bronze_df.filter(
+                F.col("txn_day") == F.lit(target_dt.isoformat()).cast("date")
+            )
         elif args.start_date and args.end_date:
-            bronze_df = bronze_df.filter(                                       # ──┐ Prune rentang tanggal
-                (F.col("txn_day") >= F.lit(start_dt.isoformat()).cast("date"))  #   │ (range backfill)
-                & (F.col("txn_day") <= F.lit(end_dt.isoformat()).cast("date"))  #   │
-            )                                                                   # ──┘
+            bronze_df = bronze_df.filter(
+                (F.col("txn_day") >= F.lit(start_dt.isoformat()).cast("date"))
+                & (F.col("txn_day") <= F.lit(end_dt.isoformat()).cast("date"))
+            )
 
-        silver_df = transform_transactions(bronze_df, run_id)                   # Transform & dedup
-        dq = validate_transactions(silver_df)                                   # Gerbang DQ wajib
+        silver_df = transform_transactions(bronze_df, run_id)
+        dq = validate_transactions(silver_df)
 
         target_path = f"s3a://{silver_bucket}/transactions"
         (
-            silver_df.write                                                     # ──┐
-            .mode("overwrite")                                                  #   │ Dynamic partition
-            .partitionBy("txn_day")                                             #   │ overwrite per hari
-            .option("compression", "snappy")                                    #   │
-            .parquet(target_path)                                               # ──┘
+            silver_df.write
+            .mode("overwrite")
+            .partitionBy("txn_day")
+            .option("compression", "snappy")
+            .parquet(target_path)
         )
 
         elapsed = max(time.perf_counter() - start_ts, 0.001)

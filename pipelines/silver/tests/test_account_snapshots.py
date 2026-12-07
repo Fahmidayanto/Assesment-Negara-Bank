@@ -103,8 +103,8 @@ def _sample_dataframes(spark: SparkSession):
     customers_df = spark.createDataFrame(
         [
             ("CUST1", "VERIFIED"),
-            ("CUST2", "PENDING"),   # ACTIVE + PENDING -> OJK non-compliant
-            ("CUST3", "REJECTED"),  # REJECTED + txn > 0 -> OJK non-compliant
+            ("CUST2", "PENDING"),
+            ("CUST3", "REJECTED"),
         ],
         schema=customers_schema,
     )
@@ -167,7 +167,7 @@ def test_idempotent_partition_overwrite(spark: SparkSession, tmp_path: Path) -> 
     df_rerun.write.mode("overwrite").partitionBy("snapshot_date").parquet(out_dir)
 
     result_df = spark.read.parquet(out_dir)
-    assert result_df.count() == 6  # 3 rows Day 1 + 3 rows Day 2 (no duplicates, Day 1 intact)
+    assert result_df.count() == 6
     day2_runs = {
         r["_run_id"]
         for r in result_df.filter(result_df.snapshot_date == date(2026, 1, 31)).collect()

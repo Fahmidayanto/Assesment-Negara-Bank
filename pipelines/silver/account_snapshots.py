@@ -54,32 +54,25 @@ def read_bronze_from_s3(
     customers_path = f"s3a://{bronze_bucket}/customers"
     txns_path = f"s3a://{bronze_bucket}/transactions"
 
-    accounts_df = spark.read.parquet(accounts_path)                             # Baca master rekening
-    customers_df = spark.read.parquet(customers_path)                           # Baca KYC nasabah
+    accounts_df = spark.read.parquet(accounts_path)
+    customers_df = spark.read.parquet(customers_path)
 
     # Incremental load: hanya baca partisi txn_day == snapshot_date (partition pruning)
     txns_df = (
-        spark.read.parquet(txns_path)                                           # ──┐
-        .filter(F.col("txn_day") == F.lit(snap_str).cast("date"))               # ──┘ Prune 1 hari saja
+        spark.read.parquet(txns_path)
+        .filter(F.col("txn_day") == F.lit(snap_str).cast("date"))
     )
     return accounts_df, txns_df, customers_df
 
 
-# ==============================================================================
 # [OPSIONAL] Reader Alternatif via JDBC (--source-mode jdbc)
 # Tidak jalan di mode default (`bronze_s3`). Disertakan untuk membuktikan
 # perbaikan bug JDBC legacy Soal 1b (env secrets, fetchsize, predicate pushdown).
-# ==============================================================================
 def read_bronze_from_jdbc(
     spark: SparkSession,
     snapshot_dt: date,
 ) -> Tuple[DataFrame, DataFrame, DataFrame]:
-    """
-    Alternative production JDBC reader (demonstrating fixes for legacy Oracle code):
-    - Credentials from environment / secret store (never hardcoded)
-    - Predicate pushdown for single-day window [snapshot_dt, snapshot_dt + 1 day)
-    - Tuned fetchsize & parallel read options
-    """
+
     pg_host = require_env("POSTGRES_HOST")
     pg_port = os.getenv("POSTGRES_PORT", "5432")
     pg_db = require_env("POSTGRES_DB")
@@ -105,22 +98,21 @@ def read_bronze_from_jdbc(
     }
 
     accounts_df = (
-        spark.read.format("jdbc")                                               # ──┐
-        .options(**common_opts, dbtable="bronze.accounts")                      #   │ Baca rekening via JDBC
-        .load()                                                                 # ──┘
+        spark.read.format("jdbc")
+        .options(**common_opts, dbtable="bronze.accounts")
+        .load()
     )
     customers_df = (
-        spark.read.format("jdbc")                                               # ──┐
-        .options(**common_opts, dbtable="bronze.customers")                     #   │ Baca KYC via JDBC
-        .load()                                                                 # ──┘
+        spark.read.format("jdbc")
+        .options(**common_opts, dbtable="bronze.customers")
+        .load()
     )
     txns_df = (
-        spark.read.format("jdbc")                                               # ──┐
-        .options(**common_opts, dbtable=txn_query)                              #   │ Predicate pushdown 1h
-        .load()                                                                 # ──┘
+        spark.read.format("jdbc")
+        .options(**common_opts, dbtable=txn_query)
+        .load()
     )
     return accounts_df, txns_df, customers_df
-# ==============================================================================
 
 def build_daily_account_snapshot(
     accounts_df: DataFrame,
@@ -129,81 +121,73 @@ def build_daily_account_snapshot(
     snapshot_dt: date,
     run_id: str,
 ) -> DataFrame:
-    """
-    Pure PySpark transformation building the Silver daily account snapshot.
-
-    - Filters ONLY `COMPLETED` transactions (excludes FAILED / REVERSED / PENDING)
-    - Aggregates daily transaction count, total, credit, and debit amounts per account
-    - Joins with accounts (1:1 guaranteed) and broadcasts KYC status from customers
-    - Flags OJK compliance (`dq_ojk_compliant`) per regulatory rules
-    """
     snap_str = snapshot_dt.isoformat()
 
     # Agregasi hanya transaksi COMPLETED agar nominal tidak bias oleh FAILED/REVERSED
     txn_agg_df = (
-        daily_txns_df                                                           # ──┐
-        .filter(F.col("status") == F.lit("COMPLETED"))                          #   │ Hanya status COMPLETED
-        .groupBy("account_id")                                                  #   │ Agregasi per rekening
-        .agg(                                                                   #   │
-            F.count("txn_id").cast("int").alias("daily_txn_count"),             #   │ Jumlah transaksi harian
-            F.sum("amount").cast(DecimalType(18, 2)).alias("daily_txn_amount"), #   │ Total nominal harian
-            F.sum(                                                              #   │ Nominal kredit masuk
+        daily_txns_df
+        .filter(F.col("status") == F.lit("COMPLETED"))
+        .groupBy("account_id")
+        .agg(
+            F.count("txn_id").cast("int").alias("daily_txn_count"),
+            F.sum("amount").cast(DecimalType(18, 2)).alias("daily_txn_amount"),
+            F.sum(
                 F.when(F.col("txn_type").isin(*CREDIT_TXN_TYPES), F.col("amount"))
-                .otherwise(F.lit(0))                                            #   │
-            )                                                                   #   │
-            .cast(DecimalType(18, 2))                                           #   │
-            .alias("daily_credit_amount"),                                      #   │
-            F.sum(                                                              #   │ Nominal debit keluar
+                .otherwise(F.lit(0))
+            )
+            .cast(DecimalType(18, 2))
+            .alias("daily_credit_amount"),
+            F.sum(
                 F.when(F.col("txn_type").isin(*DEBIT_TXN_TYPES), F.col("amount"))
-                .otherwise(F.lit(0))                                            #   │
-            )                                                                   #   │
-            .cast(DecimalType(18, 2))                                           #   │
-            .alias("daily_debit_amount"),                                       #   │
-        )                                                                       # ──┘
+                .otherwise(F.lit(0))
+            )
+            .cast(DecimalType(18, 2))
+            .alias("daily_debit_amount"),
+        )
     )
 
     # Pilih kolom KYC kecil untuk broadcast join efisien
     kyc_df = (
-        customers_df                                                            # ──┐
-        .select("customer_id", "kyc_status")                                    #   │ Ambil kolom KYC saja
-        .dropDuplicates(["customer_id"])                                        # ──┘
+        customers_df
+        .select("customer_id", "kyc_status")
+        .dropDuplicates(["customer_id"])
     )
 
     # Gabungkan accounts + agregasi transaksi + KYC + flag kepatuhan OJK
     snapshot_df = (
-        accounts_df.select(                                                     # ──┐
-            "account_id",                                                       #   │ Kolom inti rekening
-            "customer_id",                                                      #   │
-            "account_type",                                                     #   │
-            "status",                                                           #   │
-            F.col("balance").cast(DecimalType(18, 2)).alias("balance"),         #   │
+        accounts_df.select(
+            "account_id",
+            "customer_id",
+            "account_type",
+            "status",
+            F.col("balance").cast(DecimalType(18, 2)).alias("balance"),
             F.col("credit_limit").cast(DecimalType(18, 2)).alias("credit_limit"),
-        )                                                                       #   │
-        .join(txn_agg_df, on="account_id", how="left")                          #   │ Left join 1:1 txn
-        .join(F.broadcast(kyc_df), on="customer_id", how="left")                #   │ Broadcast join KYC
+        )
+        .join(txn_agg_df, on="account_id", how="left")
+        .join(F.broadcast(kyc_df), on="customer_id", how="left")
         .withColumn("daily_txn_count", F.coalesce(F.col("daily_txn_count"), F.lit(0)))
-        .withColumn(                                                            #   │ Isi NULL -> 0.00
-            "daily_txn_amount",                                                 #   │ untuk akun tanpa trx
+        .withColumn(
+            "daily_txn_amount",
             F.coalesce(F.col("daily_txn_amount"), F.lit(0)).cast(DecimalType(18, 2)),
-        )                                                                       #   │
-        .withColumn(                                                            #   │
-            "daily_credit_amount",                                              #   │
+        )
+        .withColumn(
+            "daily_credit_amount",
             F.coalesce(F.col("daily_credit_amount"), F.lit(0)).cast(DecimalType(18, 2)),
-        )                                                                       #   │
-        .withColumn(                                                            #   │
-            "daily_debit_amount",                                               #   │
+        )
+        .withColumn(
+            "daily_debit_amount",
             F.coalesce(F.col("daily_debit_amount"), F.lit(0)).cast(DecimalType(18, 2)),
-        )                                                                       #   │
-        .withColumn(                                                            #   │ Validasi aturan OJK:
-            "dq_ojk_compliant",                                                 #   │ ACTIVE -> VERIFIED
-            ~(                                                                  #   │ REJECTED -> 0 txn
+        )
+        .withColumn(
+            "dq_ojk_compliant",
+            ~(
                 ((F.col("status") == "ACTIVE") & (F.col("kyc_status") != "VERIFIED"))
                 | ((F.col("kyc_status") == "REJECTED") & (F.col("daily_txn_count") > 0))
-            ),                                                                  #   │
-        )                                                                       #   │
-        .withColumn("snapshot_date", F.lit(snap_str).cast("date"))              #   │ Kolom partisi harian
-        .withColumn("_run_id", F.lit(run_id))                                   #   │ Audit run ID (OJK)
-        .withColumn("_processed_at", F.current_timestamp())                     # ──┘ Timestamp proses
+            ),
+        )
+        .withColumn("snapshot_date", F.lit(snap_str).cast("date"))
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_processed_at", F.current_timestamp())
     )
 
     return snapshot_df.select(
@@ -301,11 +285,11 @@ def write_silver_to_minio(snapshot_df: DataFrame, silver_bucket: str) -> str:
 
     # Dynamic partition overwrite: rerun tanggal sama aman, histori tanggal lain utuh
     (
-        snapshot_df.write                                                       # ──┐
-        .mode("overwrite")                                                      #   │ Idempotent per tanggal
-        .partitionBy("snapshot_date")                                           #   │ Time-travel ready
-        .option("compression", "snappy")                                        #   │
-        .parquet(target_path)                                                   # ──┘
+        snapshot_df.write
+        .mode("overwrite")
+        .partitionBy("snapshot_date")
+        .option("compression", "snappy")
+        .parquet(target_path)
     )
     return target_path
 

@@ -86,40 +86,40 @@ def run_bronze_ingestion(spec: BronzeTableSpec, argv: Optional[List[str]] = None
     try:
         # Baca CSV dengan explicit StructType (tanpa inferSchema) agar tipe data presisi
         raw_df = (
-            spark.read                                                          # ──┐
-            .format("csv")                                                      #   │ Baca file CSV mentah
-            .option("header", "true")                                           #   │ dengan skema eksplisit
-            .option("escape", '"')                                              #   │ (handle JSON quotes)
-            .option("quote", '"')                                               #   │
-            .schema(spec.schema)                                                #   │
-            .load(str(csv_path))                                                # ──┘
+            spark.read
+            .format("csv")
+            .option("header", "true")
+            .option("escape", '"')
+            .option("quote", '"')
+            .schema(spec.schema)
+            .load(str(csv_path))
         )
 
         # Tambahkan kolom metadata audit Bronze (raw as-is + lineage metadata)
         bronze_df = (
-            raw_df                                                              # ──┐
-            .withColumn("_ingested_at", F.current_timestamp())                  #   │ Metadata audit Bronze
-            .withColumn("_source_system", F.lit(spec.source_system))            #   │ untuk kepatuhan OJK
-            .withColumn("_source_file", F.lit(spec.filename))                   # ──┘
+            raw_df
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_system", F.lit(spec.source_system))
+            .withColumn("_source_file", F.lit(spec.filename))
         )
 
         if spec.partition_col and spec.partition_source_col:
-            bronze_df = bronze_df.withColumn(                                   # ──┐ Partisi tanggal
-                spec.partition_col,                                             #   │ untuk partition
-                F.to_date(F.col(spec.partition_source_col)),                    #   │ pruning incremental
-            )                                                                   # ──┘
+            bronze_df = bronze_df.withColumn(
+                spec.partition_col,
+                F.to_date(F.col(spec.partition_source_col)),
+            )
 
         writer = (
-            bronze_df.write                                                     # ──┐
-            .mode("overwrite")                                                  #   │ Parquet writer
-            .option("compression", "snappy")                                    # ──┘
+            bronze_df.write
+            .mode("overwrite")
+            .option("compression", "snappy")
         )
         if spec.partition_col:
-            writer = writer.partitionBy(spec.partition_col)                     # Partisi per hari
+            writer = writer.partitionBy(spec.partition_col)
 
-        writer.parquet(target_path)                                             # Tulis ke MinIO Bronze
+        writer.parquet(target_path)
 
-        written_count = spark.read.parquet(target_path).count()                 # Verifikasi baris MinIO
+        written_count = spark.read.parquet(target_path).count()
         elapsed = max(time.perf_counter() - start_ts, 0.001)
         logger.info(
             "SUCCESS table=bronze.%s | records=%d | duration=%.2fs | rate=%.1f rec/s | path=%s",
@@ -131,4 +131,4 @@ def run_bronze_ingestion(spec: BronzeTableSpec, argv: Optional[List[str]] = None
         )
         return 0
     finally:
-        spark.stop()                                                            # Tutup JVM Spark bersih
+        spark.stop()
