@@ -65,8 +65,10 @@ docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U negarabank_etl -d neg
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U negarabank_etl -d negarabank_dwh -f /dev/stdin < pipelines/gold/incremental_refresh_strategy.sql
 docker compose exec -T postgres psql -U negarabank_etl -d negarabank_dwh -c "CALL gold.refresh_customer_health_incremental('2026-01-01');"
 
-# 4. Gold Star Schema DWH (Kimball 4 Dimensi SCD2/SCD1 + 2 Fact)
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U negarabank_etl -d negarabank_dwh -f /dev/stdin < pipelines/gold/dwh_star_schema.sql
+# 4. Gold Star Schema DWH (Kimball 4 Dimensi SCD2/SCD1 + 2 Fact — modular per tabel)
+for f in pipelines/gold/star_schema/*.sql; do
+  docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U negarabank_etl -d negarabank_dwh -f /dev/stdin < "$f"
+done
 docker compose exec -T postgres psql -U negarabank_etl -d negarabank_dwh -c "CALL gold.refresh_dwh_star_schema();"
 ```
 

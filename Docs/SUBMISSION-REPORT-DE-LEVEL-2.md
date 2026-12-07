@@ -106,7 +106,7 @@ Referensi detail & diagram pendukung: [`Docs/ARSITEKTUR-END-TO-END.md`](ARSITEKT
 - **Keputusan bersyarat (Go/No-Go RDS):** RDS dipertahankan hanya bila benchmark dataset penuh (8 juta rekening, 60 juta+ transaksi), concurrency BI, waktu refresh, dan biaya memenuhi target. Jika gagal, Gold regulatory dipindah ke Delta + Databricks SQL setelah adaptasi SQL dan uji parity (tidak menjalankan dua implementasi aktif sekaligus).
 
 #### Desain Data Warehouse (Gold Star Schema, Kimball Fact & SCD Type 1/2)
-- **Implementasi Runnable:** [`pipelines/gold/dwh_star_schema.sql`](../pipelines/gold/dwh_star_schema.sql) (terintegrasi pada [`orchestration/dags/gold_reporting_dag.py`](../orchestration/dags/gold_reporting_dag.py) melalui prosedur idempotent `gold.refresh_dwh_star_schema`).
+- **Implementasi Runnable (Modular per Tabel):** [`pipelines/gold/star_schema/`](../pipelines/gold/star_schema/) (`01_dim_date.sql` s.d. `07_refresh_star_schema.sql`), terintegrasi pada [`orchestration/dags/gold_reporting_dag.py`](../orchestration/dags/gold_reporting_dag.py) melalui prosedur idempotent `gold.refresh_dwh_star_schema`.
 - **Pemisahan Silver vs Gold DWH:** Layer `silver.*` berperan sebagai *conformed atomic entities* (bersih, dedup, PII-masked, natural keys), sedangkan layer `gold.*` menyajikan **Kimball Star Schema** (surrogate keys, conformed `dim_date`, SCD Type 2 untuk audit historis OJK, seluruh foreign key terindeks).
 
 | Tabel Gold | Peran Kimball / SCD | Grain & Strategi Update | Hasil Verifikasi Live |
