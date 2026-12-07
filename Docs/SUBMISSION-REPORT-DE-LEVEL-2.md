@@ -12,7 +12,7 @@ Solusi ini merancang dan mengimplementasikan platform data end-to-end untuk **Ne
 
 1. **Soal 1 (Pipeline Optimization & Orchestration):** Mengidentifikasi **8 masalah kritis** pada kode legacy, menulis ulang pipeline PySpark Silver yang incremental, idempotent, atomic staging publish (tanpa `collect()` ke driver), tervalidasi DQ & OJK (`pytest` 4/4 PASSED), serta mengorkestrasinya dengan **Airflow 3.4 Data-Aware `Asset`**, `retries=2` (alert tepat pada kegagalan ke-3), dan consumer DAG ML Credit Scoring (SLA <= 30 menit).
 2. **Soal 2 (Advanced SQL & Regulatory Mart):** Membangun `gold.monthly_customer_health_scorecard` (point-in-time balance akhir bulan & credit score per periode, `12.000` baris, **0 diff rows** parity dengan incremental), `gold.fraud_detection_alerts` (`85.243` alerts pada dataset demo lokal), dan prosedur incremental refresh atomik (benchmark lokal `10.6x` lebih cepat untuk 1 bulan vs full rebuild).
-3. **Soal 3 (Platform Architecture AWS):** Merancang platform Hybrid Medallion AWS (`ap-southeast-3` Jakarta) dengan cost model transparan berbasis unit rate (**USD 38.610,58/bulan** base, buffer 22,8% di bawah batas USD 50.000/bulan, dilengkapi sensitivity analysis), capacity planning streaming Kafka 50.000 evt/s + grain-safe stream-static join + Hot/Warm/Cold tiering (749,56 TB 5 tahun), serta column-level lineage end-to-end dan roadmap audit OJK 6 bulan.
+3. **Soal 3 (Platform Architecture AWS):** Merancang platform Hybrid Medallion AWS (`ap-southeast-3` Jakarta) dengan cost model transparan berbasis unit rate (**USD 38.610,58/bulan** base, buffer 22,8% di bawah batas USD 50.000/bulan, dilengkapi sensitivity analysis), capacity planning streaming Kafka 50.000 evt/s + grain-safe stream-static join + Hot/Warm/Cold tiering (749,56 TB 5 tahun), serta column-level lineage end-to-end.
 
 ---
 
@@ -224,15 +224,8 @@ Asumsi desain: raw Bronze dan enriched Silver disimpan 365 hari online; raw Bron
 | **BI -> Dashboard** | Metadata connector BI memetakan semantic metric dan filter ke kolom Gold beserta dataset/report ID dan versinya. |
 | **Unity Catalog / DataHub** | Unity Catalog menangkap lineage query internal Databricks [14]; external lineage API/connector menyatukan sistem non-Databricks di DataHub sebagai katalog audit terpusat (enforcement akses tetap di masing-masing engine) [15]. |
 
-#### Keamanan & Rencana Implementasi 6 Bulan (Mandat OJK)
-- **Kontrol Akses:** Unity Catalog privilege + row filter & column masks (PII NIK/phone), S3 bucket policies & IAM anti-bypass, PostgreSQL roles/grants & curated views, enkripsi KMS/TLS, serta audit log CloudTrail/CloudWatch.
-- **Roadmap 6 Bulan:**
-  - *Bulan 1:* Inventaris seluruh customer-facing metrics & definisi bisnis bersama DGQA/BI.
-  - *Bulan 2:* Instrumentasi metadata source & AWS DMS CDC.
-  - *Bulan 3:* Aktivasi penuh OpenLineage pada pipeline Q1 (`account_snapshots` & Silver) + JDBC publish mapping.
-  - *Bulan 4:* SQL column-level parsing untuk Gold (dbt/PostgreSQL) & integrasi BI connector.
-  - *Bulan 5:* Coverage test lineage, access review, dan uji replay/audit restore.
-  - *Bulan 6:* Paket audit evidence, gap register, dan sign-off DGQA (target 100% cakupan metrik terdaftar).
+#### Kontrol Akses & Keamanan Data
+- Unity Catalog privilege + row filter & column masks (PII NIK/phone), S3 bucket policies & IAM anti-bypass, PostgreSQL roles/grants & curated views, enkripsi KMS/TLS, serta audit log CloudTrail/CloudWatch.
 
 ---
 
